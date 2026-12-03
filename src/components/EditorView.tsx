@@ -53,10 +53,15 @@ export const EditorView: React.FC<EditorViewProps> = ({
     return tokenizeScript(activeScript?.content || '');
   }, [activeScript?.content]);
 
-  // Calculate estimated speaking time (approx. 320 Korean characters per minute)
-  const charCount = activeScript?.content.length || 0;
+  // Calculate estimated speaking time (approx. 320 Korean characters per minute, excluding color tags)
+  const spokenTextForCount = (activeScript?.content || '')
+    .replace(/\{([^/}]+)\}/g, (match, tag) =>
+      FONT_COLOR_MAP[tag.trim().toLowerCase()] ? '' : match
+    )
+    .replace(/\{\/[^}]*\}/g, '');
+  const charCount = spokenTextForCount.replace(/\s+/g, ' ').trim().length;
   const wordCount = parsedPreview.tokens.length;
-  const estimatedMinutes = Math.max(1, Math.ceil(charCount / 320));
+  const estimatedMinutes = wordCount === 0 ? 0 : Math.max(1, Math.ceil(charCount / 320));
 
   // Apply font color tag to selected text or current line(s)
   const handleApplyColor = (colorTag: string | null) => {
@@ -134,12 +139,12 @@ export const EditorView: React.FC<EditorViewProps> = ({
   // File import (.txt)
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || !activeScript) return;
 
     const reader = new FileReader();
     reader.onload = (event) => {
-      const content = event.target?.result as string;
-      if (content) {
+      const content = event.target?.result;
+      if (typeof content === 'string') {
         const title = file.name.replace(/\.[^/.]+$/, '');
         onUpdateScript(activeScript.id, {
           title: title || activeScript.title,
@@ -156,17 +161,19 @@ export const EditorView: React.FC<EditorViewProps> = ({
     if (!activeScript) return;
     const element = document.createElement('a');
     const file = new Blob([activeScript.content], { type: 'text/plain;charset=utf-8' });
-    element.href = URL.createObjectURL(file);
+    const objectUrl = URL.createObjectURL(file);
+    element.href = objectUrl;
     element.download = `${activeScript.title || '대본'}.txt`;
     document.body.appendChild(element);
     element.click();
     document.body.removeChild(element);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   };
 
   return (
     <div className="flex h-screen bg-[#0d0e12] text-gray-200 overflow-hidden font-sans">
       {/* Sidebar: Scripts list */}
-      <aside className="w-72 bg-[#13141a] border-r border-gray-800 flex flex-col flex-shrink-0">
+      <aside className="w-60 lg:w-72 bg-[#13141a] border-r border-gray-800 flex flex-col flex-shrink-0">
         {/* Brand Header */}
         <div className="p-5 border-b border-gray-800/80 flex items-center justify-between">
           <div className="flex items-center gap-3">
@@ -213,7 +220,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    onDeleteScript(script.id);
+                    if (window.confirm(`'${script.title || '제목 없음'}' 대본을 삭제하시겠습니까?`)) {
+                      onDeleteScript(script.id);
+                    }
                   }}
                   className="opacity-0 group-hover:opacity-100 p-1 text-gray-500 hover:text-red-400 rounded transition-opacity"
                   title="삭제"
@@ -240,18 +249,18 @@ export const EditorView: React.FC<EditorViewProps> = ({
       {/* Main Content: Script Editor */}
       <main className="flex-1 flex flex-col h-full overflow-hidden">
         {/* Editor Top Bar */}
-        <header className="h-16 border-b border-gray-800 px-6 flex items-center justify-between bg-[#111218] flex-shrink-0">
-          <div className="flex-1 max-w-lg mr-4">
+        <header className="h-16 border-b border-gray-800 px-4 lg:px-6 flex items-center justify-between gap-3 bg-[#111218] flex-shrink-0">
+          <div className="flex-1 min-w-[140px] max-w-lg">
             <input
               type="text"
               value={activeScript?.title || ''}
               onChange={(e) => onUpdateScript(activeScript.id, { title: e.target.value })}
               placeholder="대본 제목 입력..."
-              className="w-full bg-transparent text-lg font-bold text-white focus:outline-none placeholder-gray-500"
+              className="w-full bg-transparent text-base lg:text-lg font-bold text-white focus:outline-none placeholder-gray-500 select-text truncate"
             />
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 flex-shrink-0">
             {/* Import / Export */}
             <input
               type="file"
@@ -262,24 +271,24 @@ export const EditorView: React.FC<EditorViewProps> = ({
             />
             <button
               onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors"
+              className="flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors whitespace-nowrap"
               title="텍스트 파일 불러오기"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>파일 불러오기</span>
+              <span className="hidden xl:inline">파일 불러오기</span>
             </button>
 
             <button
               onClick={handleFileDownload}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors"
+              className="flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors whitespace-nowrap"
               title="텍스트 파일로 저장"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>파일 저장</span>
+              <span className="hidden xl:inline">파일 저장</span>
             </button>
 
             {/* Settings Quick Status */}
-            <div className="hidden md:flex items-center gap-2 px-3 py-1.5 bg-gray-800/60 rounded-lg border border-gray-700/60 text-xs text-gray-400">
+            <div className="hidden xl:flex items-center gap-2 px-3 py-1.5 bg-gray-800/60 rounded-lg border border-gray-700/60 text-xs text-gray-400 whitespace-nowrap">
               <span className="flex items-center gap-1">
                 <Mic className={`w-3.5 h-3.5 ${settings.voiceTracking ? 'text-blue-400' : 'text-gray-500'}`} />
                 <span>{settings.voiceTracking ? '음성추적 ON' : '일반스크롤'}</span>
@@ -291,16 +300,17 @@ export const EditorView: React.FC<EditorViewProps> = ({
             {/* Settings */}
             <button
               onClick={onOpenSettings}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors"
+              className="flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors whitespace-nowrap"
+              title="환경설정"
             >
               <Sliders className="w-3.5 h-3.5" />
-              <span>환경설정</span>
+              <span className="hidden sm:inline">환경설정</span>
             </button>
 
             {/* Start Prompter Button */}
             <button
               onClick={onStartPrompter}
-              className="flex items-center gap-2 px-5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-xl font-bold text-sm shadow-lg shadow-blue-600/30 transition-all transform active:scale-95"
+              className="flex items-center gap-2 px-4 lg:px-5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-xl font-bold text-sm shadow-lg shadow-blue-600/30 transition-all transform active:scale-95 whitespace-nowrap"
             >
               <Play className="w-4 h-4 fill-current" />
               <span>프롬프터 시작</span>
@@ -374,7 +384,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 value={activeScript?.content || ''}
                 onChange={(e) => onUpdateScript(activeScript.id, { content: e.target.value })}
                 placeholder="# 1. 토크형 오프닝&#10;{노랑} [진행자] 안녕하세요, 반갑습니다! 오늘 스마트 프롬프터 토크쇼에 오신 여러분을 환영합니다.&#10;{하늘} [출연자A] 네, 안녕하세요! 초대해 주셔서 정말 감사합니다.&#10;{초록} [출연자B] 반갑습니다 여러분! 오늘 알찬 이야기를 들려드리겠습니다."
-                className="flex-1 w-full p-5 bg-[#14141a] border border-gray-800 rounded-2xl text-gray-100 placeholder-gray-600 text-base leading-relaxed focus:outline-none focus:border-blue-500/80 focus:ring-2 focus:ring-blue-500/20 resize-none font-sans"
+                className="flex-1 w-full p-5 bg-[#14141a] border border-gray-800 rounded-2xl text-gray-100 placeholder-gray-600 text-base leading-relaxed focus:outline-none focus:border-blue-500/80 focus:ring-2 focus:ring-blue-500/20 resize-none font-sans select-text"
               />
             </div>
 
@@ -429,8 +439,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
                         {line.tokens.map((tok) => (
                           <span
                             key={`prev-tok-${tok.index}`}
-                            className="inline-block mr-1.5"
-                            style={{ color: tok.color || '#ffffff' }}
+                            className={`inline-block mr-1.5 ${
+                              tok.isParenthetical ? 'opacity-60 italic text-gray-400 font-normal' : ''
+                            }`}
+                            style={!tok.isParenthetical ? { color: tok.color || '#ffffff' } : undefined}
                           >
                             {tok.word}
                           </span>

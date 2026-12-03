@@ -43,19 +43,15 @@ const DEFAULT_SETTINGS: PrompterSettings = {
 export function App() {
   // 1. 대본 목록 로드 및 상태
   const [scripts, setScripts] = useState<Script[]>(() => {
-    const saved = localStorage.getItem('prompter_scripts');
-    if (saved) {
-      try {
+    try {
+      const saved = localStorage.getItem('prompter_scripts');
+      if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.map((s: Script) =>
-            s.id === 'default-script' && !s.content.includes('{노랑}')
-              ? { ...s, content: DEFAULT_SAMPLE_SCRIPT }
-              : s
-          );
+          return parsed;
         }
-      } catch (e) {}
-    }
+      }
+    } catch (e) {}
     return [
       {
         id: 'default-script',
@@ -72,12 +68,12 @@ export function App() {
 
   // 2. 프롬프터 설정 상태
   const [settings, setSettings] = useState<PrompterSettings>(() => {
-    const saved = localStorage.getItem('prompter_settings');
-    if (saved) {
-      try {
+    try {
+      const saved = localStorage.getItem('prompter_settings');
+      if (saved) {
         return { ...DEFAULT_SETTINGS, ...JSON.parse(saved) };
-      } catch (e) {}
-    }
+      }
+    } catch (e) {}
     return DEFAULT_SETTINGS;
   });
 
@@ -92,6 +88,7 @@ export function App() {
   const [currentSpokenTokenIndex, setCurrentSpokenTokenIndex] = useState<number>(0);
   const [speechMatchCount, setSpeechMatchCount] = useState<number>(0);
   const [manualJumpRevision, setManualJumpRevision] = useState<number>(0);
+  const [resetRevision, setResetRevision] = useState<number>(0);
 
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [progressPercent, setProgressPercent] = useState<number>(0);
@@ -152,14 +149,22 @@ export function App() {
     }
   }, [activeSentenceIndex, sentenceLines]);
 
-  // Save scripts to localStorage
+  // Save scripts to localStorage safely
   useEffect(() => {
-    localStorage.setItem('prompter_scripts', JSON.stringify(scripts));
+    try {
+      localStorage.setItem('prompter_scripts', JSON.stringify(scripts));
+    } catch (e) {
+      console.warn('Failed to save scripts to localStorage:', e);
+    }
   }, [scripts]);
 
-  // Save settings to localStorage
+  // Save settings to localStorage safely
   useEffect(() => {
-    localStorage.setItem('prompter_settings', JSON.stringify(settings));
+    try {
+      localStorage.setItem('prompter_settings', JSON.stringify(settings));
+    } catch (e) {
+      console.warn('Failed to save settings to localStorage:', e);
+    }
   }, [settings]);
 
   // Timer effect (실제 발화가 시작되었거나 수동 스크롤 재생 중일 때 카운트)
@@ -183,10 +188,10 @@ export function App() {
     };
   }, []);
 
-  // Update speech tracker language when setting changes
+  // Update speech tracker language when setting changes (live restart if already listening)
   useEffect(() => {
     if (speechTrackerRef.current) {
-      speechTrackerRef.current.language = settings.voiceLanguage;
+      speechTrackerRef.current.setLanguage(settings.voiceLanguage);
     }
   }, [settings.voiceLanguage]);
 
@@ -255,12 +260,14 @@ export function App() {
   }, []);
 
   const handleReset = useCallback(() => {
+    lastManualJumpTimeRef.current = performance.now();
     setIsPlaying(true);
     setHasSpokenStarted(false);
     tokenIndexRef.current = 0;
     setCurrentSpokenTokenIndex(0);
     setSpeechMatchCount(0);
     setManualJumpRevision(0);
+    setResetRevision((r) => r + 1);
     setElapsedSeconds(0);
     setProgressPercent(0);
   }, []);
@@ -273,6 +280,7 @@ export function App() {
   }, []);
 
   const handleStartPrompter = useCallback(() => {
+    lastManualJumpTimeRef.current = performance.now();
     setMode('prompt');
     setIsPlaying(true);
     setHasSpokenStarted(false); // 강사가 처음 말하기 전에는 절대 혼자 스크롤되지 않음!
@@ -280,6 +288,7 @@ export function App() {
     setCurrentSpokenTokenIndex(0);
     setSpeechMatchCount(0);
     setManualJumpRevision(0);
+    setResetRevision((r) => r + 1);
     setElapsedSeconds(0);
     setProgressPercent(0);
     setSpeechError(null);
@@ -326,23 +335,20 @@ export function App() {
     setProgressPercent((prev) => (Math.abs(prev - percent) >= 0.4 ? Math.round(percent * 10) / 10 : prev));
   }, []);
 
-  // Keyboard Shortcuts (NG 한 문장 되감기 및 제어)
+  // Keyboard Shortcuts (설정 모달 ESC 닫기 + 프롬프터 NG 되감기 및 제어)
   useEffect(() => {
-    if (mode !== 'prompt') return;
-
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
+      // 설정 모달이 열려 있을 때는 ESC로 모달만 닫고 프롬프터 단축키는 차단
+      if (isSettingsOpen) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          setIsSettingsOpen(false);
+        }
+        return;
+      }
 
-      if (e.key === 'PageUp' || e.key === 'Prior') {
-        e.preventDefault();
-        window.dispatchEvent(new CustomEvent('prompter-page-scroll', { detail: { direction: -1 } }));
-        return;
-      }
-      if (e.key === 'PageDown' || e.key === 'Next') {
-        e.preventDefault();
-        window.dispatchEvent(new CustomEvent('prompter-page-scroll', { detail: { direction: 1 } }));
-        return;
-      }
+      if (mode !== 'prompt') return;
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
 
       switch (e.code) {
         case 'Space':
@@ -372,14 +378,6 @@ export function App() {
           e.preventDefault();
           handleAdvanceLine();
           break;
-        case 'PageUp':
-          e.preventDefault();
-          window.dispatchEvent(new CustomEvent('prompter-page-scroll', { detail: { direction: -1 } }));
-          break;
-        case 'PageDown':
-          e.preventDefault();
-          window.dispatchEvent(new CustomEvent('prompter-page-scroll', { detail: { direction: 1 } }));
-          break;
         case 'KeyR':
           e.preventDefault();
           handleReset();
@@ -395,12 +393,20 @@ export function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [mode, handleTogglePlay, handleRewindLine, handleAdvanceLine, handleReset, handleBackToEdit]);
+  }, [mode, isSettingsOpen, handleTogglePlay, handleRewindLine, handleAdvanceLine, handleReset, handleBackToEdit]);
 
   // Script CRUD Handlers
   const handleSelectScript = (id: string) => {
     setCurrentScriptId(id);
-    handleReset();
+    setIsPlaying(false);
+    setHasSpokenStarted(false);
+    tokenIndexRef.current = 0;
+    setCurrentSpokenTokenIndex(0);
+    setSpeechMatchCount(0);
+    setManualJumpRevision(0);
+    setResetRevision((r) => r + 1);
+    setElapsedSeconds(0);
+    setProgressPercent(0);
   };
 
   const handleUpdateScript = (id: string, updates: Partial<Script>) => {
@@ -452,6 +458,8 @@ export function App() {
             currentSpokenTokenIndex={currentSpokenTokenIndex}
             speechMatchCount={speechMatchCount}
             manualJumpRevision={manualJumpRevision}
+            resetRevision={resetRevision}
+            isSettingsOpen={isSettingsOpen}
             hasSpokenStarted={hasSpokenStarted}
             isPlaying={isPlaying}
             audioVolume={audioVolume}
@@ -466,6 +474,7 @@ export function App() {
           />
           <ControlBar
             isPlaying={isPlaying}
+            isSettingsOpen={isSettingsOpen}
             onTogglePlay={handleTogglePlay}
             onReset={handleReset}
             onBackToEdit={handleBackToEdit}

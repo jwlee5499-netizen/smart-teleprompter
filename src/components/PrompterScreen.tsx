@@ -10,6 +10,8 @@ interface PrompterScreenProps {
   currentSpokenTokenIndex: number;
   speechMatchCount: number;
   manualJumpRevision: number;
+  resetRevision: number;
+  isSettingsOpen?: boolean;
   hasSpokenStarted: boolean;
   isPlaying: boolean;
   audioVolume?: number;
@@ -30,6 +32,8 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   currentSpokenTokenIndex,
   speechMatchCount,
   manualJumpRevision,
+  resetRevision,
+  isSettingsOpen = false,
   hasSpokenStarted,
   isPlaying,
   audioVolume = 0,
@@ -49,6 +53,8 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
   // Pre-calculate line height in px for accurate positioning
   const lineHeightPx = Math.round(settings.fontSize * settings.lineHeight);
+  const lineHeightPxRef = useRef<number>(lineHeightPx);
+  lineHeightPxRef.current = lineHeightPx;
   const shadedBandHeight = lineHeightPx + 20;
 
   // Broadcast Predictive Continuous Scroll Engine Refs
@@ -59,6 +65,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   const maxSafeCeilingYRef = useRef<number>(0);
   const manualTargetYRef = useRef<number>(0);
   const isGlidingManualRef = useRef<boolean>(false);
+  const shouldSyncGuideOnGlideEndRef = useRef<boolean>(false);
 
   // Real-time Speaker Pace Prediction Refs (px/sec)
   const predictedSpeedRef = useRef<number>(Math.max(28, lineHeightPx * 0.40));
@@ -74,6 +81,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   const audioVolumeRef = useRef<number>(audioVolume);
   audioVolumeRef.current = audioVolume;
   const manualSyncTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Trim stale DOM element refs when script changes
+  useEffect(() => {
+    tokenElementsRef.current.length = tokens.length;
+  }, [tokens]);
 
   // Clean up debounce timer on unmount
   useEffect(() => {
@@ -249,17 +261,41 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     [tokens, getElementTargetY, lineHeightPx]
   );
 
-  // Helper: find which sentence is currently sitting at the reading guide line
+  // Helper: find which token row / sentence is currently sitting at the reading guide line
   const findTokenAtGuideLine = useCallback((): { sentenceIndex: number; tokenIndex: number } | null => {
     const viewport = viewportRef.current;
-    if (!viewport || sentenceElementsRef.current.size === 0) return null;
+    if (!viewport || tokens.length === 0) return null;
 
     const guideY = viewport.clientHeight * (settings.guidePosition / 100);
     const viewportRect = viewport.getBoundingClientRect();
 
-    let closestSentenceIdx = -1;
+    // 긴 다중 줄 문장에서도 정확히 가이드라인에 걸린 줄의 첫 어절을 찾기 위해 토큰 단위 스캔 우선 적용
+    let closestTokenIdx = -1;
     let minDistance = Infinity;
 
+    for (let i = 0; i < tokens.length; i++) {
+      const el = tokenElementsRef.current[i];
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      const centerY = rect.top + rect.height / 2 - viewportRect.top;
+      const dist = Math.abs(centerY - guideY);
+      // 같은 줄(y 차이가 10px 이내)이라면 줄의 앞쪽 어절을 유지
+      if (dist + 6 < minDistance) {
+        minDistance = dist;
+        closestTokenIdx = i;
+      }
+    }
+
+    if (closestTokenIdx !== -1 && tokens[closestTokenIdx]) {
+      return {
+        sentenceIndex: tokens[closestTokenIdx].sentenceIndex,
+        tokenIndex: closestTokenIdx,
+      };
+    }
+
+    // Fallback: sentenceElementsRef scan
+    let closestSentenceIdx = -1;
+    minDistance = Infinity;
     sentenceElementsRef.current.forEach((el, sIdx) => {
       const rect = el.getBoundingClientRect();
       const centerY = rect.top + rect.height / 2 - viewportRect.top;
@@ -280,40 +316,89 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       }
     }
     return null;
-  }, [lines, settings.guidePosition]);
+  }, [lines, tokens, settings.guidePosition]);
 
-  // 1. Handle explicit manual jumps (Left Arrow 1-sentence rewind, Right Arrow advance, Mouse click start, Chapter jump, Reset)
+  // 1-A. Handle explicit Reset (R key, Reset button, Start Prompter, Script change)
   useEffect(() => {
-    const targetTokenIdx = currentTokenIdxRef.current;
-    if (targetTokenIdx === 0 && manualJumpRevision === 0) {
-      scrollYRef.current = 0;
-      confirmedTargetYRef.current = 0;
-      predictedTargetYRef.current = 0;
-      maxSafeCeilingYRef.current = lineHeightPx * 0.45;
-      manualTargetYRef.current = 0;
-      velocityRef.current = 0;
-      lastConfirmedYRef.current = 0;
-      lastMatchTimeRef.current = 0;
-      predictedSpeedRef.current = Math.max(28, lineHeightPx * 0.40);
-      isGlidingManualRef.current = false;
-      if (contentTrackRef.current) {
-        contentTrackRef.current.style.transform = `translate3d(0, 0px, 0)`;
-      }
-      return;
+    const lh = lineHeightPxRef.current;
+    scrollYRef.current = 0;
+    confirmedTargetYRef.current = 0;
+    predictedTargetYRef.current = 0;
+    maxSafeCeilingYRef.current = lh * 1.25;
+    manualTargetYRef.current = 0;
+    velocityRef.current = 0;
+    lastConfirmedYRef.current = 0;
+    lastMatchTimeRef.current = 0;
+    lastReportedProgressRef.current = -1;
+    lastSyncedSentenceRef.current = 0;
+    predictedSpeedRef.current = Math.max(28, lh * 0.40);
+    isGlidingManualRef.current = false;
+    shouldSyncGuideOnGlideEndRef.current = false;
+    if (contentTrackRef.current) {
+      contentTrackRef.current.style.transform = `translate3d(0, 0px, 0)`;
     }
+  }, [resetRevision]);
 
-    const bounds = computeTargetBoundsForToken(targetTokenIdx, false);
+  const computeTargetBoundsRef = useRef(computeTargetBoundsForToken);
+  computeTargetBoundsRef.current = computeTargetBoundsForToken;
+
+  // 1-B. Handle explicit manual jumps (Left Arrow 1-sentence rewind, Right Arrow advance, Mouse click start, Chapter jump)
+  useEffect(() => {
+    if (manualJumpRevision === 0) return;
+
+    const targetTokenIdx = currentTokenIdxRef.current;
+    const bounds = computeTargetBoundsRef.current(targetTokenIdx, false);
     if (bounds !== null) {
-      manualTargetYRef.current = bounds.confirmedY;
-      confirmedTargetYRef.current = bounds.confirmedY;
-      predictedTargetYRef.current = bounds.confirmedY;
-      maxSafeCeilingYRef.current = bounds.safeCeilingY;
-      lastConfirmedYRef.current = bounds.confirmedY;
+      const viewport = viewportRef.current;
+      const track = contentTrackRef.current;
+      const maxScrollY = viewport && track ? Math.max(0, track.scrollHeight - viewport.clientHeight) : bounds.confirmedY;
+      const clampedY = Math.max(0, Math.min(maxScrollY, bounds.confirmedY));
+
+      manualTargetYRef.current = clampedY;
+      confirmedTargetYRef.current = clampedY;
+      predictedTargetYRef.current = clampedY;
+      maxSafeCeilingYRef.current = clampedY + lineHeightPxRef.current * 1.25;
+      lastConfirmedYRef.current = clampedY;
       lastMatchTimeRef.current = 0;
+      shouldSyncGuideOnGlideEndRef.current = false;
       isGlidingManualRef.current = true;
       velocityRef.current = 0;
     }
-  }, [manualJumpRevision, computeTargetBoundsForToken, lineHeightPx]);
+  }, [manualJumpRevision]);
+
+  // 1-C. Re-anchor scroll position when typography/layout settings or viewport size change mid-script
+  useEffect(() => {
+    const reanchorToCurrentToken = () => {
+      if (isGlidingManualRef.current || currentTokenIdxRef.current <= 0) return;
+      const bounds = computeTargetBoundsForToken(currentTokenIdxRef.current, false);
+      const viewport = viewportRef.current;
+      const track = contentTrackRef.current;
+      if (!bounds || !viewport || !track) return;
+
+      const maxScrollY = Math.max(0, track.scrollHeight - viewport.clientHeight);
+      const clampedY = Math.max(0, Math.min(maxScrollY, bounds.confirmedY));
+      scrollYRef.current = clampedY;
+      confirmedTargetYRef.current = clampedY;
+      predictedTargetYRef.current = clampedY;
+      maxSafeCeilingYRef.current = clampedY + lineHeightPx * 1.25;
+      lastConfirmedYRef.current = clampedY;
+      track.style.transform = `translate3d(0, -${clampedY.toFixed(2)}px, 0)`;
+    };
+
+    const rafId = requestAnimationFrame(reanchorToCurrentToken);
+    window.addEventListener('resize', reanchorToCurrentToken);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', reanchorToCurrentToken);
+    };
+  }, [
+    settings.fontSize,
+    settings.lineHeight,
+    settings.marginHorizontal,
+    settings.guidePosition,
+    computeTargetBoundsForToken,
+    lineHeightPx,
+  ]);
 
   // 2. When speech recognition matches spoken words: update speaker pace estimation & continuous target bounds (forward-only)
   useEffect(() => {
@@ -368,30 +453,39 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
         if (isGlidingManualRef.current) {
           // Smooth studio camera glide when user presses ← (한 문장 위로), clicks a starting sentence, or uses mouse wheel / PageUp / PageDown
-          const diff = manualTargetYRef.current - scrollYRef.current;
+          const clampedManualTarget = Math.max(0, Math.min(maxScrollY, manualTargetYRef.current));
+          manualTargetYRef.current = clampedManualTarget;
+          const diff = clampedManualTarget - scrollYRef.current;
           if (Math.abs(diff) > 0.6) {
-            scrollYRef.current += diff * Math.min(1, dt * 18);
-            confirmedTargetYRef.current = manualTargetYRef.current;
-            predictedTargetYRef.current = manualTargetYRef.current;
+            scrollYRef.current = Math.max(
+              0,
+              Math.min(maxScrollY, scrollYRef.current + diff * Math.min(1, dt * 18))
+            );
+            confirmedTargetYRef.current = clampedManualTarget;
+            predictedTargetYRef.current = clampedManualTarget;
           } else {
-            scrollYRef.current = manualTargetYRef.current;
-            confirmedTargetYRef.current = manualTargetYRef.current;
-            predictedTargetYRef.current = manualTargetYRef.current;
+            scrollYRef.current = clampedManualTarget;
+            confirmedTargetYRef.current = clampedManualTarget;
+            predictedTargetYRef.current = clampedManualTarget;
+            maxSafeCeilingYRef.current = clampedManualTarget + lineHeightPx * 1.25;
+            lastConfirmedYRef.current = clampedManualTarget;
             isGlidingManualRef.current = false;
 
-            // When manual glide finishes, align reading token bounds to guideline
-            const guideHit = findTokenAtGuideLine();
-            if (guideHit) {
-              lastSyncedSentenceRef.current = guideHit.sentenceIndex;
-              const bounds = computeTargetBoundsForToken(guideHit.tokenIndex, false);
-              if (bounds) {
-                confirmedTargetYRef.current = bounds.confirmedY;
-                predictedTargetYRef.current = bounds.confirmedY;
-                maxSafeCeilingYRef.current = bounds.safeCeilingY;
-                lastConfirmedYRef.current = bounds.confirmedY;
-              }
-              if (onSyncGuideTokenIndex) {
-                onSyncGuideTokenIndex(guideHit.tokenIndex, true);
+            if (maxScrollY > 0) {
+              const pct = Math.min(100, Math.max(0, (scrollYRef.current / maxScrollY) * 100));
+              lastReportedProgressRef.current = pct;
+              onUpdateProgress(pct);
+            }
+
+            // 마우스 휠 / PageUp / PageDown 등 자유 수동 스크롤 완료 시에만 가이드라인 위치의 어절과 동기화
+            if (shouldSyncGuideOnGlideEndRef.current) {
+              shouldSyncGuideOnGlideEndRef.current = false;
+              const guideHit = findTokenAtGuideLine();
+              if (guideHit) {
+                lastSyncedSentenceRef.current = guideHit.sentenceIndex;
+                if (onSyncGuideTokenIndex) {
+                  onSyncGuideTokenIndex(guideHit.tokenIndex, true);
+                }
               }
             }
           }
@@ -408,6 +502,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
               0,
               Math.min(maxScrollY, scrollYRef.current + velocityRef.current * dt)
             );
+            // 수동 모드 도중 음성 동조 ON으로 전환해도 자연스럽게 이어지도록 목표 위치 동기화
+            confirmedTargetYRef.current = scrollYRef.current;
+            predictedTargetYRef.current = scrollYRef.current;
+            maxSafeCeilingYRef.current = scrollYRef.current + lineHeightPx * 1.25;
+            lastConfirmedYRef.current = scrollYRef.current;
           } else {
             // [방송 스튜디오급 저크 프리(Jerk-Free) 유체 순항 스크롤 엔진]:
             // 급가속/급제동을 원천 방지하는 물리 가속도 제한(Acceleration Limiting)과
@@ -557,22 +656,25 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       manualTargetYRef.current = nextY;
       confirmedTargetYRef.current = nextY;
       predictedTargetYRef.current = nextY;
-      maxSafeCeilingYRef.current = nextY + lineHeightPx * 0.45;
+      maxSafeCeilingYRef.current = nextY + lineHeightPx * 1.25;
       lastConfirmedYRef.current = nextY;
       velocityRef.current = 0;
+      shouldSyncGuideOnGlideEndRef.current = true;
       isGlidingManualRef.current = true;
 
-      // Debounce guideline token sync to prevent thrashing and to ensure DOM has updated
+      // Fallback debounce sync in case delta is tiny and glide finishes immediately
       if (manualSyncTimerRef.current) {
         clearTimeout(manualSyncTimerRef.current);
       }
       manualSyncTimerRef.current = setTimeout(() => {
-        const guideHit = findTokenAtGuideLine();
-        if (guideHit && onSyncGuideTokenIndex) {
-          lastSyncedSentenceRef.current = guideHit.sentenceIndex;
-          onSyncGuideTokenIndex(guideHit.tokenIndex, true);
+        if (!isGlidingManualRef.current) {
+          const guideHit = findTokenAtGuideLine();
+          if (guideHit && onSyncGuideTokenIndex) {
+            lastSyncedSentenceRef.current = guideHit.sentenceIndex;
+            onSyncGuideTokenIndex(guideHit.tokenIndex, true);
+          }
         }
-      }, 120);
+      }, 220);
     },
     [findTokenAtGuideLine, onSyncGuideTokenIndex, lineHeightPx]
   );
@@ -580,6 +682,8 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   // Global window wheel event listener to ensure mouse wheel works anywhere on screen
   useEffect(() => {
     const handleGlobalWheel = (e: WheelEvent) => {
+      if (isSettingsOpen) return;
+
       // Don't intercept scroll inside drawer or modals if they are scrollable
       const target = e.target as HTMLElement;
       if (target?.closest?.('.overflow-y-auto')) {
@@ -601,12 +705,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     return () => {
       window.removeEventListener('wheel', handleGlobalWheel, { capture: true });
     };
-  }, [performManualScrollDelta, lineHeightPx]);
+  }, [performManualScrollDelta, lineHeightPx, isSettingsOpen]);
 
-  // PageUp / PageDown keyboard and custom event handler
+  // PageUp / PageDown keyboard handler
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
+      if (isSettingsOpen) return;
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
 
       const isPageUp = e.key === 'PageUp' || e.code === 'PageUp' || e.key === 'Prior';
       const isPageDown = e.key === 'PageDown' || e.code === 'PageDown' || e.key === 'Next';
@@ -621,23 +726,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       }
     };
 
-    const handleCustomPageScroll = (e: Event) => {
-      const customEvt = e as CustomEvent<{ direction: number }>;
-      const viewport = viewportRef.current;
-      if (!viewport) return;
-
-      const pageSize = viewport.clientHeight * 0.75;
-      const delta = customEvt.detail.direction * pageSize;
-      performManualScrollDelta(delta);
-    };
-
     window.addEventListener('keydown', handleKeyDown, { capture: true });
-    window.addEventListener('prompter-page-scroll', handleCustomPageScroll);
     return () => {
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
-      window.removeEventListener('prompter-page-scroll', handleCustomPageScroll);
     };
-  }, [performManualScrollDelta]);
+  }, [performManualScrollDelta, isSettingsOpen]);
 
   // Theme styles
   const getThemeClass = () => {
@@ -758,29 +851,29 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             )}
           </div>
 
-          {/* 우측 챕터 목차 버튼 */}
-          {chapters.length > 0 && (
-            <div
-              className="absolute right-4 pointer-events-auto flex items-center gap-1.5"
-              style={{
-                bottom: `${Math.round(shadedBandHeight / 2 + 8)}px`,
-              }}
-            >
-              <button
-                onClick={() => setIsChapterDrawerOpen(!isChapterDrawerOpen)}
-                className="flex items-center gap-1.5 px-3 py-1 bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-semibold rounded-full shadow-lg backdrop-blur-md transition-all border border-blue-400/40"
-                title="대본 챕터 목차 열기"
-              >
-                <List className="w-3.5 h-3.5" />
-                <span>챕터 ({chapters.length})</span>
-              </button>
-            </div>
-          )}
-
           {/* 우측 인디케이터 화살표 */}
           <div className="absolute right-4 -translate-y-1/2 text-blue-400/70 font-mono text-sm">
             ◀
           </div>
+        </div>
+      )}
+
+      {/* 우측 챕터 목차 버튼 (가이드바 숨김 시에도 항상 접근 가능) */}
+      {chapters.length > 0 && (
+        <div
+          className="absolute right-4 z-30 pointer-events-auto flex items-center gap-1.5 transition-all duration-300"
+          style={{
+            top: `calc(${settings.guidePosition}% - ${Math.round(shadedBandHeight / 2 + 34)}px)`,
+          }}
+        >
+          <button
+            onClick={() => setIsChapterDrawerOpen(!isChapterDrawerOpen)}
+            className="flex items-center gap-1.5 px-3 py-1 bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-semibold rounded-full shadow-lg backdrop-blur-md transition-all border border-blue-400/40"
+            title="대본 챕터 목차 열기"
+          >
+            <List className="w-3.5 h-3.5" />
+            <span>챕터 ({chapters.length})</span>
+          </button>
         </div>
       )}
 
@@ -845,7 +938,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             wordBreak: 'keep-all',
           }}
         >
-          {lines.map((line) => {
+          {tokens.length === 0 ? (
+            <div className="flex flex-col items-center justify-center text-center py-12 opacity-60">
+              <p className="text-2xl font-bold mb-2">대본 내용이 비어 있습니다</p>
+              <p className="text-base font-normal">좌측 상단의 &apos;대본 편집&apos; 버튼을 눌러 발표 대본을 입력해 주세요.</p>
+            </div>
+          ) : (
+            lines.map((line) => {
             // 1) 챕터 구분 헤더 라인
             if (line.isChapterHeading && line.chapterTitle) {
               return (
@@ -936,7 +1035,8 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                 ))}
               </div>
             );
-          })}
+          })
+          )}
         </div>
       </div>
     </div>
@@ -948,6 +1048,8 @@ export const PrompterScreen = React.memo(PrompterScreenComponent, (prev, next) =
     prev.currentSpokenTokenIndex === next.currentSpokenTokenIndex &&
     prev.speechMatchCount === next.speechMatchCount &&
     prev.manualJumpRevision === next.manualJumpRevision &&
+    prev.resetRevision === next.resetRevision &&
+    prev.isSettingsOpen === next.isSettingsOpen &&
     prev.hasSpokenStarted === next.hasSpokenStarted &&
     prev.isPlaying === next.isPlaying &&
     prev.settings === next.settings &&

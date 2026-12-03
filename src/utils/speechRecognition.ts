@@ -183,8 +183,16 @@ export function isKoreanWordSimilar(scriptWord: string, spokenWord: string): boo
 
   // 3. 2글자 이상 어근 일치 및 활용형 대응
   if (minLen >= 2) {
-    // 2글자 단어에서 첫 글자가 같은 조사 차이 (예: "돈을" vs "돈이", "집에" vs "집을")
-    if (minLen === 2 && maxLen === 2 && scriptWord[0] === spokenWord[0]) {
+    // 2글자 단어에서 첫 글자가 같고 두 번째 글자가 모두 한국어 조사인 경우만 허용
+    // (예: "돈을" vs "돈이", "집에" vs "집을"은 허용하되 "시인" vs "시작", "오늘" vs "오후" 오매칭 차단)
+    const KOREAN_PARTICLES_1CHAR = '은는이가을를에도로와과의만';
+    if (
+      minLen === 2 &&
+      maxLen === 2 &&
+      scriptWord[0] === spokenWord[0] &&
+      KOREAN_PARTICLES_1CHAR.includes(scriptWord[1]) &&
+      KOREAN_PARTICLES_1CHAR.includes(spokenWord[1])
+    ) {
       return true;
     }
 
@@ -275,16 +283,31 @@ export function tokenizeScript(text: string): {
       return;
     }
 
-    // 1. 줄 시작 부분에 전체 줄 색상 태그가 있는 경우 확인 (단, 줄 안에 닫는 태그 {/} 가 없는 경우에만 줄 전체 기본색으로 적용)
+    // 1. 줄 시작 부분에 전체 줄 색상 태그가 있는 경우 확인
+    // - 줄에 닫는 태그 {/} 가 없거나,
+    // - 줄 시작 태그가 공백으로 구분되고({노랑} ...) 그 뒤 첫 {/} 이전에 또 다른 인라인 색상 태그({빨강} 등)가 먼저 나오면
+    //   줄 전체 기본색({노랑}) + 인라인 강조({빨강}...{/}) 중첩 구문으로 인식하여 줄 기본색을 보존합니다.
     let lineDefaultColor: string | undefined;
     const hasClosingTagInLine = /\{\/[^}]*\}/.test(workingLine);
-    const lineColorMatch = workingLine.match(/^\{([^/}]+)\}\s*/);
+    const lineColorMatch = workingLine.match(/^\{([^/}]+)\}(\s*)/);
 
-    if (lineColorMatch && !hasClosingTagInLine) {
+    if (lineColorMatch) {
       const tagKey = lineColorMatch[1].trim().toLowerCase();
       if (FONT_COLOR_MAP[tagKey]) {
-        lineDefaultColor = FONT_COLOR_MAP[tagKey];
-        workingLine = workingLine.slice(lineColorMatch[0].length).trim();
+        const restAfterTag = workingLine.slice(lineColorMatch[0].length);
+        const firstCloseIdx = restAfterTag.search(/\{\/[^}]*\}/);
+        const nextOpenIdx = restAfterTag.search(/\{([^/}]+)\}/);
+        const hasLeadingSpace = lineColorMatch[2].length > 0;
+        const isLineLevelWithInnerInline =
+          hasLeadingSpace &&
+          firstCloseIdx !== -1 &&
+          nextOpenIdx !== -1 &&
+          nextOpenIdx < firstCloseIdx;
+
+        if (!hasClosingTagInLine || isLineLevelWithInnerInline) {
+          lineDefaultColor = FONT_COLOR_MAP[tagKey];
+          workingLine = restAfterTag.trim();
+        }
       }
     }
 
@@ -561,15 +584,18 @@ export function findMatchingTokenIndex(
   // 단일 단어로도 다음 문장으로 튕겨 올라가는 치명적 오류가 발생하므로 누수되지 않도록 엄격히 차단합니다.
   const zone1End = currentSentenceEnd;
 
-  // 다음 문장(Zone 2)의 경계 계산
+  // 다음 문장(Zone 2)의 경계 계산 (괄호 지문만으로 이루어진 줄/문장은 건너뛰고 실제 발화할 다음 문장을 찾음)
   let nextSentenceStart = -1;
   let nextSentenceEnd = -1;
+  let nextSentenceIdx = -1;
   for (let i = currentSentenceEnd + 1; i < tokens.length; i++) {
     if (tokens[i].sentenceIndex > currentSentenceIdx) {
-      if (nextSentenceStart === -1) {
+      if (nextSentenceIdx === -1) {
+        if (tokens[i].isParenthetical) continue;
+        nextSentenceIdx = tokens[i].sentenceIndex;
         nextSentenceStart = i;
-      }
-      if (tokens[i].sentenceIndex === tokens[nextSentenceStart].sentenceIndex) {
+        nextSentenceEnd = i;
+      } else if (tokens[i].sentenceIndex === nextSentenceIdx) {
         nextSentenceEnd = i;
       } else {
         break;
@@ -646,8 +672,11 @@ export function findMatchingTokenIndex(
   for (let s = latestSpoken.length - 1; s >= 0; s--) {
     const spWord = latestSpoken[s];
     if (spWord.length < 2) continue;
+    const isStopword = KOREAN_STOPWORDS.has(spWord);
 
     for (let i = startIdx; i <= zone1End; i++) {
+      // 불용어 단일 단어로는 현재 위치 기준 4어절 이상 건너뛰는 오매칭 방지
+      if (isStopword && i - startIdx > 4) break;
       if (isTokenMatch(tokens[i], spWord)) {
         return i;
       }
@@ -744,15 +773,27 @@ export function findMatchingTokenIndex(
       }
     }
 
-    // 2-C) 현재 문장이 이미 끝까지 완독된 상태(startIdx >= currentSentenceEnd)에서만
-    //      다음 문장의 첫 번째 단어 단일 매칭을 허용합니다.
+    // 2-C) 현재 문장의 마지막 발화 어절까지 완독된 상태(문장 끝 괄호 지문 제외)에서만
+    //      다음 문장의 첫 번째 발화 단어 단일 매칭을 허용합니다.
     //      (아직 현재 문장을 읽는 중에는 단일 단어로 다음 문장으로 절대 넘어가지 못합니다.)
-    if (startIdx >= currentSentenceEnd) {
+    let lastSpokenInCurrentSentence = currentSentenceEnd;
+    while (
+      lastSpokenInCurrentSentence > startIdx &&
+      tokens[lastSpokenInCurrentSentence]?.isParenthetical
+    ) {
+      lastSpokenInCurrentSentence--;
+    }
+
+    const nextSentenceFirstSpoken = getNextNonParentheticalIndex(tokens, nextSentenceStart);
+    if (
+      startIdx >= lastSpokenInCurrentSentence &&
+      nextSentenceFirstSpoken <= nextSentenceEnd
+    ) {
       for (let s = activeRecentSpoken.length - 1; s >= 0; s--) {
         const spWord = activeRecentSpoken[s];
-        if (spWord.length < 2) continue;
-        if (isTokenMatch(tokens[nextSentenceStart], spWord)) {
-          return nextSentenceStart;
+        if (spWord.length < 2 || KOREAN_STOPWORDS.has(spWord)) continue;
+        if (isTokenMatch(tokens[nextSentenceFirstSpoken], spWord)) {
+          return nextSentenceFirstSpoken;
         }
       }
     }
@@ -803,6 +844,7 @@ export function findMatchingTokenIndex(
 export class SpeechTracker {
   private recognition: any = null;
   private isListeningRequested: boolean = false;
+  private startSessionId: number = 0;
   private audioContext: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private microphoneStream: MediaStream | null = null;
@@ -832,6 +874,7 @@ export class SpeechTracker {
       this.recognition.lang = this.language;
 
       this.recognition.onresult = (event: any) => {
+        if (!this.isListeningRequested) return;
         const latestIdx = event.results.length - 1;
         if (latestIdx < event.resultIndex) return;
 
@@ -850,12 +893,23 @@ export class SpeechTracker {
         }
 
         let userMsg = event.error;
-        if (event.error === 'not-allowed') {
+        let isFatal = false;
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
           userMsg = '마이크 권한이 차단되었습니다. 브라우저 주소창 좌측의 설정/자물쇠 아이콘에서 마이크를 허용해주세요.';
+          isFatal = true;
         } else if (event.error === 'network') {
           userMsg = '음성 인식 서버(인터넷) 연결을 확인해주세요.';
         } else if (event.error === 'audio-capture') {
           userMsg = '마이크 하드웨어를 찾을 수 없습니다. 마이크 연결을 확인해주세요.';
+          isFatal = true;
+        }
+
+        if (isFatal) {
+          this.isListeningRequested = false;
+          this.cleanupAudioMeter();
+          if (this.onStateChangeCallback) {
+            this.onStateChangeCallback(false);
+          }
         }
 
         if (this.onErrorCallback) {
@@ -868,6 +922,7 @@ export class SpeechTracker {
           setTimeout(() => {
             if (this.isListeningRequested && this.recognition) {
               try {
+                this.recognition.lang = this.language;
                 this.recognition.start();
               } catch (e) {}
             }
@@ -888,12 +943,57 @@ export class SpeechTracker {
     return !!(win?.SpeechRecognition || win?.webkitSpeechRecognition);
   }
 
-  public async startAudioMeter(onVolume: (vol: number) => void): Promise<boolean> {
+  public setLanguage(lang: string) {
+    if (this.language === lang) return;
+    this.language = lang;
+    if (this.recognition) {
+      this.recognition.lang = lang;
+      // 현재 음성 인식 중이면 언어 변경을 즉시 반영하기 위해 재시작 (onend에서 자동 재시작됨)
+      if (this.isListeningRequested) {
+        try {
+          this.recognition.stop();
+        } catch (e) {}
+      }
+    }
+  }
+
+  private cleanupAudioMeter() {
+    globalAudioState.volume = 0;
+
+    if (this.animFrameId) {
+      cancelAnimationFrame(this.animFrameId);
+      this.animFrameId = null;
+    }
+
+    if (this.microphoneStream) {
+      this.microphoneStream.getTracks().forEach((track) => track.stop());
+      this.microphoneStream = null;
+    }
+
+    if (this.audioContext) {
+      try {
+        this.audioContext.close();
+      } catch (e) {}
+      this.audioContext = null;
+    }
+
+    this.analyser = null;
+  }
+
+  public async startAudioMeter(onVolume: (vol: number) => void, sessionId?: number): Promise<boolean> {
     this.onVolumeChangeCallback = onVolume;
+    this.cleanupAudioMeter();
 
     try {
       if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+
+        // getUserMedia 대기 중에 stop() 또는 새 start()가 호출되었다면 스트림 누수를 막기 위해 즉시 해제
+        if (!this.isListeningRequested || (sessionId !== undefined && sessionId !== this.startSessionId)) {
+          stream.getTracks().forEach((track) => track.stop());
+          return false;
+        }
+
         this.microphoneStream = stream;
 
         const win = window as IWindow;
@@ -950,6 +1050,9 @@ export class SpeechTracker {
         return true;
       }
     } catch (err: any) {
+      if (sessionId !== undefined && sessionId !== this.startSessionId) {
+        return false;
+      }
       console.warn('Microphone permission / AudioMeter error:', err);
       if (this.onErrorCallback) {
         if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
@@ -976,13 +1079,19 @@ export class SpeechTracker {
       return;
     }
 
+    const sessionId = ++this.startSessionId;
     this.onResultCallback = onResult;
     this.onErrorCallback = onError;
     this.onStateChangeCallback = onStateChange;
     this.isListeningRequested = true;
 
     if (onVolume) {
-      await this.startAudioMeter(onVolume);
+      await this.startAudioMeter(onVolume, sessionId);
+    }
+
+    // 비동기 마이크 초기화 중 stop()이나 다른 start()가 호출되었으면 음성인식을 시작하지 않음
+    if (!this.isListeningRequested || sessionId !== this.startSessionId) {
+      return;
     }
 
     if (this.recognition) {
@@ -993,7 +1102,12 @@ export class SpeechTracker {
           this.onStateChangeCallback(true);
         }
       } catch (e: any) {
-        if (e.name !== 'InvalidStateError') {
+        if (e.name === 'InvalidStateError') {
+          // 이미 동작 중인 경우 정상 리스닝 상태로 유지
+          if (this.onStateChangeCallback) {
+            this.onStateChangeCallback(true);
+          }
+        } else {
           console.warn('Recognition start error:', e);
         }
       }
@@ -1001,25 +1115,9 @@ export class SpeechTracker {
   }
 
   public stop() {
+    this.startSessionId++;
     this.isListeningRequested = false;
-    globalAudioState.volume = 0;
-
-    if (this.animFrameId) {
-      cancelAnimationFrame(this.animFrameId);
-      this.animFrameId = null;
-    }
-
-    if (this.microphoneStream) {
-      this.microphoneStream.getTracks().forEach((track) => track.stop());
-      this.microphoneStream = null;
-    }
-
-    if (this.audioContext) {
-      try {
-        this.audioContext.close();
-      } catch (e) {}
-      this.audioContext = null;
-    }
+    this.cleanupAudioMeter();
 
     if (this.recognition) {
       try {

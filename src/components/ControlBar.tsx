@@ -22,6 +22,7 @@ import { PrompterSettings } from '../types';
 
 interface ControlBarProps {
   isPlaying: boolean;
+  isSettingsOpen?: boolean;
   onTogglePlay: () => void;
   onReset: () => void;
   onBackToEdit: () => void;
@@ -42,6 +43,7 @@ interface ControlBarProps {
 
 export const ControlBar: React.FC<ControlBarProps> = ({
   isPlaying,
+  isSettingsOpen = false,
   onTogglePlay,
   onReset,
   onBackToEdit,
@@ -61,24 +63,36 @@ export const ControlBar: React.FC<ControlBarProps> = ({
 }) => {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isVisible, setIsVisible] = useState(true);
+  const [isHoveringControls, setIsHoveringControls] = useState(false);
 
-  // Auto-hide controls when mouse is inactive
+  // Auto-hide controls when playing and mouse is inactive; immediately reveal when paused or hovering controls
   useEffect(() => {
-    let timeout: NodeJS.Timeout;
-    const handleMouseMove = () => {
-      setIsVisible(true);
-      clearTimeout(timeout);
-      if (isPlaying) {
+    let timeout: NodeJS.Timeout | undefined;
+
+    const scheduleHide = () => {
+      if (timeout) clearTimeout(timeout);
+      if (isPlaying && !isHoveringControls && !isSettingsOpen) {
         timeout = setTimeout(() => setIsVisible(false), 3500);
       }
+    };
+
+    if (!isPlaying || isHoveringControls || isSettingsOpen) {
+      setIsVisible(true);
+    } else {
+      scheduleHide();
+    }
+
+    const handleMouseMove = () => {
+      setIsVisible(true);
+      scheduleHide();
     };
 
     window.addEventListener('mousemove', handleMouseMove);
     return () => {
       window.removeEventListener('mousemove', handleMouseMove);
-      clearTimeout(timeout);
+      if (timeout) clearTimeout(timeout);
     };
-  }, [isPlaying]);
+  }, [isPlaying, isHoveringControls, isSettingsOpen]);
 
   // Fullscreen change listener
   useEffect(() => {
@@ -117,6 +131,8 @@ export const ControlBar: React.FC<ControlBarProps> = ({
     <>
       {/* Top Floating Info Bar (Timer, Progress, Edit button, Mic Status) */}
       <div
+        onMouseEnter={() => setIsHoveringControls(true)}
+        onMouseLeave={() => setIsHoveringControls(false)}
         className={`fixed top-0 left-0 right-0 z-40 transition-opacity duration-300 ${
           isVisible || !!speechError ? 'opacity-100' : 'opacity-0 hover:opacity-100'
         }`}
@@ -231,6 +247,8 @@ export const ControlBar: React.FC<ControlBarProps> = ({
 
       {/* Bottom Main Controls */}
       <div
+        onMouseEnter={() => setIsHoveringControls(true)}
+        onMouseLeave={() => setIsHoveringControls(false)}
         className={`fixed bottom-6 left-1/2 -translate-x-1/2 z-40 transition-all duration-300 ${
           isVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4 hover:opacity-100 hover:translate-y-0'
         }`}
