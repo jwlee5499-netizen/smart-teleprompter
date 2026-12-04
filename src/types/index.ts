@@ -60,3 +60,18 @@ export interface SpeechRecognitionState {
   error: string | null;
   isSupported: boolean;
 }
+
+export interface CloudSyncConfig {
+  token: string;
+  gistId: string | null;
+  username: string | null;
+  autoSync: boolean;
+  lastSyncedAt: number | null;
+}
+
+export interface PrompterBackupPayload {
+  version: number;
+  exportedAt: number;
+  scripts: Script[];
+  settings?: PrompterSettings;
+}

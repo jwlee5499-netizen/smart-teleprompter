@@ -1,10 +1,21 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { Script, PrompterSettings, PrompterMode } from './types';
+import { Script, PrompterSettings, PrompterMode, CloudSyncConfig, PrompterBackupPayload } from './types';
 import { tokenizeScript, findMatchingTokenIndex, SpeechTracker } from './utils/speechRecognition';
+import {
+  loadCloudSyncConfig,
+  saveCloudSyncConfig,
+  clearCloudSyncConfig,
+  DEFAULT_CLOUD_CONFIG,
+  mergeScripts,
+  createBackupPayload,
+  uploadToGitHubGist,
+  decodeScriptFromShareHash,
+} from './utils/cloudSync';
 import { EditorView } from './components/EditorView';
 import { PrompterScreen } from './components/PrompterScreen';
 import { ControlBar } from './components/ControlBar';
 import { SettingsModal } from './components/SettingsModal';
+import { CloudSyncModal, CloudModalTab } from './components/CloudSyncModal';
 
 const DEFAULT_SAMPLE_SCRIPT = `# 1. 토크형 오프닝 (출연자별 색상 구분)
 {노랑} [진행자] 안녕하세요, 반갑습니다! 오늘 스마트 음성 추적 프롬프터 시연에 오신 여러분을 진심으로 환영합니다.
@@ -94,6 +105,35 @@ export function App() {
   const [progressPercent, setProgressPercent] = useState<number>(0);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
 
+  // 4. 클라우드 동기화 · 백업 · 공유 상태
+  const [cloudConfig, setCloudConfig] = useState<CloudSyncConfig>(() => loadCloudSyncConfig());
+  const [isCloudModalOpen, setIsCloudModalOpen] = useState<boolean>(false);
+  const [cloudModalTab, setCloudModalTab] = useState<CloudModalTab>('cloud');
+  const [isAutoSyncing, setIsAutoSyncing] = useState<boolean>(false);
+  const [toastNotice, setToastNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const toastTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const hasMountedScriptsRef = useRef<boolean>(false);
+  const cloudConfigRef = useRef<CloudSyncConfig>(cloudConfig);
+  cloudConfigRef.current = cloudConfig;
+  const settingsRef = useRef<PrompterSettings>(settings);
+  settingsRef.current = settings;
+  const scriptsRef = useRef<Script[]>(scripts);
+  scriptsRef.current = scripts;
+
+  const showToast = useCallback((text: string, type: 'success' | 'error' = 'success') => {
+    setToastNotice({ type, text });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToastNotice(null);
+    }, 4000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
   // Refs for real-time speech & mouse interaction
   const speechTrackerRef = useRef<SpeechTracker | null>(null);
   const tokenIndexRef = useRef<number>(currentSpokenTokenIndex);
@@ -166,6 +206,78 @@ export function App() {
       console.warn('Failed to save settings to localStorage:', e);
     }
   }, [settings]);
+
+  // Save cloud sync config to localStorage safely
+  useEffect(() => {
+    saveCloudSyncConfig(cloudConfig);
+  }, [cloudConfig]);
+
+  // Receive shared script from URL hash (#share=...) when opening a share link on another PC
+  useEffect(() => {
+    const importFromHash = async () => {
+      const hash = window.location.hash;
+      if (!hash || !hash.includes('share=')) return;
+      try {
+        const shared = await decodeScriptFromShareHash(hash);
+        if (!shared) return;
+
+        // Clean URL hash immediately so refreshing won't re-import
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+
+        const now = Date.now();
+        const existingDuplicate = scriptsRef.current.find(
+          (s) => s.title.trim() === shared.title.trim() && s.content === shared.content
+        );
+
+        if (existingDuplicate) {
+          setCurrentScriptId(existingDuplicate.id);
+        } else {
+          const incomingScript: Script = {
+            id: `shared-${now}`,
+            title: shared.title,
+            content: shared.content,
+            updatedAt: now,
+          };
+          setScripts((prev) => [incomingScript, ...prev]);
+          setCurrentScriptId(incomingScript.id);
+        }
+        setMode('edit');
+        showToast(`공유받은 대본 '${shared.title}'을(를) 보관함에 저장했습니다!`);
+      } catch (err: any) {
+        showToast(err?.message || '공유 링크를 해석하지 못했습니다.', 'error');
+      }
+    };
+
+    importFromHash();
+    window.addEventListener('hashchange', importFromHash);
+    return () => window.removeEventListener('hashchange', importFromHash);
+  }, [showToast]);
+
+  // Auto-sync to GitHub Private Gist (debounced 3 seconds after script edits when enabled)
+  useEffect(() => {
+    if (!hasMountedScriptsRef.current) {
+      hasMountedScriptsRef.current = true;
+      return;
+    }
+    if (!cloudConfig.token || !cloudConfig.autoSync) return;
+
+    const timer = setTimeout(async () => {
+      const cfg = cloudConfigRef.current;
+      if (!cfg.token || !cfg.autoSync) return;
+      setIsAutoSyncing(true);
+      try {
+        const payload = createBackupPayload(scripts, settingsRef.current);
+        const { gistId, syncedAt } = await uploadToGitHubGist(cfg.token, cfg.gistId, payload);
+        setCloudConfig((prev) => ({ ...prev, gistId, lastSyncedAt: syncedAt }));
+      } catch (err) {
+        console.warn('Auto cloud sync failed:', err);
+      } finally {
+        setIsAutoSyncing(false);
+      }
+    }, 3000);
+
+    return () => clearTimeout(timer);
+  }, [scripts, cloudConfig.token, cloudConfig.autoSync]);
 
   // Timer effect (실제 발화가 시작되었거나 수동 스크롤 재생 중일 때 카운트)
   useEffect(() => {
@@ -335,14 +447,15 @@ export function App() {
     setProgressPercent((prev) => (Math.abs(prev - percent) >= 0.4 ? Math.round(percent * 10) / 10 : prev));
   }, []);
 
-  // Keyboard Shortcuts (설정 모달 ESC 닫기 + 프롬프터 NG 되감기 및 제어)
+  // Keyboard Shortcuts (설정/클라우드 모달 ESC 닫기 + 프롬프터 NG 되감기 및 제어)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // 설정 모달이 열려 있을 때는 ESC로 모달만 닫고 프롬프터 단축키는 차단
-      if (isSettingsOpen) {
+      // 모달이 열려 있을 때는 ESC로 모달만 닫고 프롬프터 단축키는 차단
+      if (isSettingsOpen || isCloudModalOpen) {
         if (e.code === 'Escape') {
           e.preventDefault();
-          setIsSettingsOpen(false);
+          if (isCloudModalOpen) setIsCloudModalOpen(false);
+          if (isSettingsOpen) setIsSettingsOpen(false);
         }
         return;
       }
@@ -393,7 +506,72 @@ export function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [mode, isSettingsOpen, handleTogglePlay, handleRewindLine, handleAdvanceLine, handleReset, handleBackToEdit]);
+  }, [mode, isSettingsOpen, isCloudModalOpen, handleTogglePlay, handleRewindLine, handleAdvanceLine, handleReset, handleBackToEdit]);
+
+  // Cloud Sync & Backup Handlers
+  const handleUpdateCloudConfig = useCallback((updates: Partial<CloudSyncConfig>) => {
+    setCloudConfig((prev) => ({ ...prev, ...updates }));
+  }, []);
+
+  const handleDisconnectCloud = useCallback(() => {
+    clearCloudSyncConfig();
+    setCloudConfig({ ...DEFAULT_CLOUD_CONFIG });
+  }, []);
+
+  const handleOpenCloudModal = useCallback((tab: CloudModalTab = 'cloud') => {
+    setCloudModalTab(tab);
+    setIsCloudModalOpen(true);
+  }, []);
+
+  const handleApplyImportedScripts = useCallback(
+    (payload: PrompterBackupPayload, importMode: 'merge' | 'replace', includeSettings: boolean) => {
+      if (includeSettings && payload.settings) {
+        setSettings((prev) => ({ ...prev, ...payload.settings }));
+      }
+
+      if (importMode === 'replace') {
+        setScripts(payload.scripts);
+        if (payload.scripts[0]) {
+          setCurrentScriptId(payload.scripts[0].id);
+        }
+        return {
+          addedCount: payload.scripts.length,
+          updatedCount: 0,
+          totalCount: payload.scripts.length,
+        };
+      }
+
+      const { merged, addedCount, updatedCount } = mergeScripts(scripts, payload.scripts);
+      setScripts(merged);
+      if (addedCount > 0 && merged[0]) {
+        setCurrentScriptId(merged[0].id);
+      }
+      return {
+        addedCount,
+        updatedCount,
+        totalCount: merged.length,
+      };
+    },
+    [scripts]
+  );
+
+  // 여러 대본 파일(.txt/.md) 한꺼번에 보관함에 저장
+  const handleImportMultipleScripts = useCallback(
+    (imported: Script[]) => {
+      if (imported.length === 0) return;
+      const { merged, addedCount, updatedCount } = mergeScripts(scripts, imported);
+      setScripts(merged);
+      setCurrentScriptId(imported[0].id);
+      showToast(
+        addedCount > 0
+          ? `${addedCount}개의 대본을 보관함에 저장했습니다.`
+          : updatedCount > 0
+          ? `${updatedCount}개의 대본을 업데이트했습니다.`
+          : '동일한 내용의 대본이 이미 보관함에 있습니다.'
+      );
+    },
+    [scripts, showToast]
+  );
 
   // Script CRUD Handlers
   const handleSelectScript = (id: string) => {
@@ -435,6 +613,8 @@ export function App() {
     }
   };
 
+  const isAnyModalOpen = isSettingsOpen || isCloudModalOpen;
+
   return (
     <div className="w-screen h-screen overflow-hidden select-none">
       {mode === 'edit' ? (
@@ -445,9 +625,20 @@ export function App() {
           onUpdateScript={handleUpdateScript}
           onCreateScript={handleCreateScript}
           onDeleteScript={handleDeleteScript}
+          onImportScripts={handleImportMultipleScripts}
+          onImportBackupPayload={(payload) => {
+            const res = handleApplyImportedScripts(payload, 'merge', false);
+            showToast(
+              `백업 병합 완료! (${res.addedCount}개 추가, ${res.updatedCount}개 업데이트 / 전체 ${res.totalCount}개)`
+            );
+          }}
+          onNotifyError={(msg) => showToast(msg, 'error')}
           onStartPrompter={handleStartPrompter}
           settings={settings}
           onOpenSettings={() => setIsSettingsOpen(true)}
+          cloudConfig={cloudConfig}
+          isAutoSyncing={isAutoSyncing}
+          onOpenCloudSync={handleOpenCloudModal}
         />
       ) : (
         <>
@@ -459,7 +650,7 @@ export function App() {
             speechMatchCount={speechMatchCount}
             manualJumpRevision={manualJumpRevision}
             resetRevision={resetRevision}
-            isSettingsOpen={isSettingsOpen}
+            isSettingsOpen={isAnyModalOpen}
             hasSpokenStarted={hasSpokenStarted}
             isPlaying={isPlaying}
             audioVolume={audioVolume}
@@ -474,7 +665,7 @@ export function App() {
           />
           <ControlBar
             isPlaying={isPlaying}
-            isSettingsOpen={isSettingsOpen}
+            isSettingsOpen={isAnyModalOpen}
             onTogglePlay={handleTogglePlay}
             onReset={handleReset}
             onBackToEdit={handleBackToEdit}
@@ -502,6 +693,38 @@ export function App() {
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
       />
+
+      {/* Cloud Sync / Backup / Share Modal */}
+      <CloudSyncModal
+        isOpen={isCloudModalOpen}
+        initialTab={cloudModalTab}
+        onClose={() => setIsCloudModalOpen(false)}
+        scripts={scripts}
+        activeScript={activeScript}
+        settings={settings}
+        cloudConfig={cloudConfig}
+        onUpdateCloudConfig={handleUpdateCloudConfig}
+        onDisconnectCloud={handleDisconnectCloud}
+        onApplyImportedScripts={handleApplyImportedScripts}
+      />
+
+      {/* Floating Toast Notification */}
+      {toastNotice && (
+        <div
+          className={`fixed bottom-6 right-6 z-[60] max-w-md px-4 py-3 rounded-xl border shadow-2xl backdrop-blur-xl text-xs font-medium flex items-center gap-2.5 transition-all ${
+            toastNotice.type === 'error'
+              ? 'bg-red-950/95 border-red-500/60 text-red-100'
+              : 'bg-emerald-950/95 border-emerald-500/60 text-emerald-100'
+          }`}
+        >
+          <span
+            className={`w-2 h-2 rounded-full flex-shrink-0 ${
+              toastNotice.type === 'error' ? 'bg-red-400' : 'bg-emerald-400'
+            }`}
+          />
+          <span>{toastNotice.text}</span>
+        </div>
+      )}
     </div>
   );
 }

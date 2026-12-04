@@ -1,6 +1,8 @@
 import React, { useRef, useState, useMemo } from 'react';
-import { Script, PrompterSettings } from '../types';
+import { Script, PrompterSettings, CloudSyncConfig, PrompterBackupPayload } from '../types';
 import { FONT_COLOR_PRESETS, FONT_COLOR_MAP, tokenizeScript } from '../utils/speechRecognition';
+import { parseBackupJson } from '../utils/cloudSync';
+import { CloudModalTab } from './CloudSyncModal';
 import {
   Play,
   Plus,
@@ -16,6 +18,10 @@ import {
   Eraser,
   Eye,
   Bookmark,
+  Cloud,
+  Search,
+  Link2,
+  RefreshCw,
 } from 'lucide-react';
 
 interface EditorViewProps {
@@ -25,9 +31,15 @@ interface EditorViewProps {
   onUpdateScript: (id: string, updates: Partial<Script>) => void;
   onCreateScript: () => void;
   onDeleteScript: (id: string) => void;
+  onImportScripts: (scripts: Script[]) => void;
+  onImportBackupPayload: (payload: PrompterBackupPayload) => void;
+  onNotifyError: (message: string) => void;
   onStartPrompter: () => void;
   settings: PrompterSettings;
   onOpenSettings: () => void;
+  cloudConfig: CloudSyncConfig;
+  isAutoSyncing?: boolean;
+  onOpenCloudSync: (tab?: CloudModalTab) => void;
 }
 
 export const EditorView: React.FC<EditorViewProps> = ({
@@ -37,16 +49,46 @@ export const EditorView: React.FC<EditorViewProps> = ({
   onUpdateScript,
   onCreateScript,
   onDeleteScript,
+  onImportScripts,
+  onImportBackupPayload,
+  onNotifyError,
   onStartPrompter,
   settings,
   onOpenSettings,
+  cloudConfig,
+  isAutoSyncing = false,
+  onOpenCloudSync,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // 기본적으로 컬러 미리보기를 항상 켜두어 색상이 적용된 모습을 즉시 볼 수 있게 함
   const [showColorPreview, setShowColorPreview] = useState<boolean>(true);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
 
   const activeScript = scripts.find((s) => s.id === currentScriptId) || scripts[0];
+
+  const filteredScripts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return scripts;
+    return scripts.filter(
+      (s) => s.title.toLowerCase().includes(q) || s.content.toLowerCase().includes(q)
+    );
+  }, [scripts, searchQuery]);
+
+  const formatShortDate = (ts?: number) => {
+    if (!ts) return '';
+    try {
+      return new Intl.DateTimeFormat('ko-KR', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      }).format(new Date(ts));
+    } catch {
+      return '';
+    }
+  };
 
   // 실시간 컬러 미리보기용 파싱 (줄 전체 색상 + 부분 드래그 인라인 색상 + 화자 배지 모두 완벽 반영)
   const parsedPreview = useMemo(() => {
@@ -136,24 +178,64 @@ export const EditorView: React.FC<EditorViewProps> = ({
     });
   };
 
-  // File import (.txt)
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !activeScript) return;
+  // Process single or multiple uploaded/dropped files (.txt, .md, or .json backup)
+  const processIncomingFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const content = event.target?.result;
-      if (typeof content === 'string') {
-        const title = file.name.replace(/\.[^/.]+$/, '');
-        onUpdateScript(activeScript.id, {
-          title: title || activeScript.title,
-          content,
-        });
+    const textScripts: Script[] = [];
+    const now = Date.now();
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      try {
+        const text = await file.text();
+        if (file.name.toLowerCase().endsWith('.json')) {
+          const payload = parseBackupJson(text);
+          onImportBackupPayload(payload);
+        } else {
+          const title = file.name.replace(/\.[^/.]+$/, '') || `대본 ${i + 1}`;
+          textScripts.push({
+            id: `script-${now}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            title,
+            content: text,
+            updatedAt: now + i,
+          });
+        }
+      } catch (err: any) {
+        onNotifyError(`'${file.name}' 불러오기 실패: ${err?.message || '파일을 읽을 수 없습니다.'}`);
       }
-    };
-    reader.readAsText(file);
+    }
+
+    if (textScripts.length > 0) {
+      onImportScripts(textScripts);
+    }
+  };
+
+  // File import (multiple .txt/.md/.json)
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      await processIncomingFiles(e.target.files);
+    }
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDraggingFile(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+    setIsDraggingFile(false);
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      await processIncomingFiles(e.dataTransfer.files);
+    }
   };
 
   // File export (.txt)
@@ -171,77 +253,172 @@ export const EditorView: React.FC<EditorViewProps> = ({
   };
 
   return (
-    <div className="flex h-screen bg-[#0d0e12] text-gray-200 overflow-hidden font-sans">
+    <div
+      className="flex h-screen bg-[#0d0e12] text-gray-200 overflow-hidden font-sans relative"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Drag & Drop Overlay */}
+      {isDraggingFile && (
+        <div className="absolute inset-0 z-50 bg-blue-950/80 backdrop-blur-sm border-4 border-dashed border-blue-400 flex flex-col items-center justify-center pointer-events-none">
+          <Upload className="w-12 h-12 text-blue-300 mb-3" />
+          <p className="text-xl font-bold text-white">대본 파일을 여기에 놓으세요</p>
+          <p className="text-sm text-blue-200 mt-1">
+            여러 개의 .txt / .md 대본 파일 또는 .json 전체 백업 파일을 한꺼번에 저장할 수 있습니다
+          </p>
+        </div>
+      )}
+
       {/* Sidebar: Scripts list */}
-      <aside className="w-60 lg:w-72 bg-[#13141a] border-r border-gray-800 flex flex-col flex-shrink-0">
+      <aside className="w-64 lg:w-72 bg-[#13141a] border-r border-gray-800 flex flex-col flex-shrink-0">
         {/* Brand Header */}
-        <div className="p-5 border-b border-gray-800/80 flex items-center justify-between">
+        <div className="p-4 lg:p-5 border-b border-gray-800/80 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center shadow-lg shadow-blue-500/20">
+            <div className="w-9 h-9 lg:w-10 lg:h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center shadow-lg shadow-blue-500/20">
               <Sparkles className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h1 className="font-bold text-white tracking-tight">스마트 프롬프터</h1>
-              <p className="text-xs text-gray-400">Smart Voice Prompter</p>
+              <h1 className="font-bold text-white tracking-tight text-sm lg:text-base">스마트 프롬프터</h1>
+              <p className="text-[11px] text-gray-400">Smart Voice Prompter</p>
             </div>
           </div>
         </div>
 
         {/* Script List Header */}
-        <div className="px-4 py-3 flex items-center justify-between border-b border-gray-800/50">
-          <span className="text-xs font-semibold uppercase tracking-wider text-gray-400">대본 보관함</span>
-          <button
-            onClick={onCreateScript}
-            className="flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 font-medium px-2 py-1 rounded-md hover:bg-blue-950/40 transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>새 대본</span>
-          </button>
+        <div className="px-4 py-2.5 flex items-center justify-between border-b border-gray-800/50">
+          <span className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+            대본 보관함 ({scripts.length})
+          </span>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-1 text-xs text-emerald-400 hover:text-emerald-300 font-medium px-2 py-1 rounded-md hover:bg-emerald-950/40 transition-colors"
+              title="미리 받아둔 .txt / .md 대본 파일 여러 개를 한꺼번에 보관함에 추가"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>파일 추가</span>
+            </button>
+            <button
+              onClick={onCreateScript}
+              className="flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 font-medium px-2 py-1 rounded-md hover:bg-blue-950/40 transition-colors"
+              title="빈 대본 새로 만들기"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>새 대본</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Search box */}
+        <div className="px-3 pt-2.5 pb-1">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-gray-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="저장된 대본 검색..."
+              className="w-full pl-8 pr-3 py-1.5 bg-[#0e0f14] border border-gray-800 rounded-lg text-xs text-gray-200 placeholder-gray-500 focus:outline-none focus:border-blue-500/60 select-text"
+            />
+          </div>
         </div>
 
         {/* Script List */}
         <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
-          {scripts.map((script) => (
-            <div
-              key={script.id}
-              onClick={() => onSelectScript(script.id)}
-              className={`group flex items-center justify-between p-3 rounded-xl cursor-pointer transition-all ${
-                script.id === currentScriptId
-                  ? 'bg-blue-600/20 border border-blue-500/50 text-white shadow-sm'
-                  : 'hover:bg-gray-800/60 text-gray-400 hover:text-gray-200 border border-transparent'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 overflow-hidden">
-                <FileText className={`w-4 h-4 flex-shrink-0 ${script.id === currentScriptId ? 'text-blue-400' : 'text-gray-500'}`} />
-                <span className="truncate text-sm font-medium">{script.title || '제목 없음'}</span>
-              </div>
-
-              {scripts.length > 1 && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (window.confirm(`'${script.title || '제목 없음'}' 대본을 삭제하시겠습니까?`)) {
-                      onDeleteScript(script.id);
-                    }
-                  }}
-                  className="opacity-0 group-hover:opacity-100 p-1 text-gray-500 hover:text-red-400 rounded transition-opacity"
-                  title="삭제"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              )}
+          {filteredScripts.length === 0 ? (
+            <div className="text-center py-6 text-xs text-gray-500">
+              검색 결과가 없습니다
             </div>
-          ))}
+          ) : (
+            filteredScripts.map((script) => (
+              <div
+                key={script.id}
+                onClick={() => onSelectScript(script.id)}
+                className={`group flex items-center justify-between p-2.5 rounded-xl cursor-pointer transition-all ${
+                  script.id === currentScriptId
+                    ? 'bg-blue-600/20 border border-blue-500/50 text-white shadow-sm'
+                    : 'hover:bg-gray-800/60 text-gray-400 hover:text-gray-200 border border-transparent'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 overflow-hidden">
+                  <FileText
+                    className={`w-4 h-4 flex-shrink-0 mt-0.5 ${
+                      script.id === currentScriptId ? 'text-blue-400' : 'text-gray-500'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-medium">{script.title || '제목 없음'}</div>
+                    <div className="text-[10px] text-gray-500 mt-0.5">
+                      {formatShortDate(script.updatedAt)}
+                    </div>
+                  </div>
+                </div>
+
+                {scripts.length > 1 && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (window.confirm(`'${script.title || '제목 없음'}' 대본을 삭제하시겠습니까?`)) {
+                        onDeleteScript(script.id);
+                      }
+                    }}
+                    className="opacity-0 group-hover:opacity-100 p-1 text-gray-500 hover:text-red-400 rounded transition-opacity flex-shrink-0"
+                    title="삭제"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ))
+          )}
         </div>
 
-        {/* Bottom Feature Guide */}
-        <div className="p-4 border-t border-gray-800/80 bg-[#101116] space-y-2">
-          <div className="flex items-center gap-2 text-xs font-medium text-amber-400">
-            <Palette className="w-4 h-4" />
-            <span>토크형 화자별 컬러 미리보기</span>
-          </div>
-          <p className="text-[11px] text-gray-400 leading-relaxed">
-            원하는 줄이나 단어를 드래그한 뒤 색상 버튼을 누르면 우측 <strong>실시간 컬러 미리보기</strong>에 즉시 색상이 적용되어 표시됩니다.
+        {/* Bottom Cloud Sync & Cross-PC Card */}
+        <div className="p-3.5 border-t border-gray-800/80 bg-[#101116] space-y-2.5">
+          <button
+            type="button"
+            onClick={() => onOpenCloudSync('cloud')}
+            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl border text-left transition-all ${
+              cloudConfig.token
+                ? 'bg-emerald-950/30 hover:bg-emerald-950/50 border-emerald-600/50 text-emerald-200'
+                : 'bg-blue-950/30 hover:bg-blue-950/50 border-blue-600/40 text-blue-200'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {isAutoSyncing ? (
+                <RefreshCw className="w-4 h-4 text-emerald-400 animate-spin flex-shrink-0" />
+              ) : (
+                <Cloud
+                  className={`w-4 h-4 flex-shrink-0 ${
+                    cloudConfig.token ? 'text-emerald-400' : 'text-blue-400'
+                  }`}
+                />
+              )}
+              <div className="min-w-0">
+                <div className="text-xs font-bold truncate">
+                  {cloudConfig.token
+                    ? isAutoSyncing
+                      ? '클라우드 자동 저장 중...'
+                      : '클라우드 동기화 연결됨'
+                    : '다른 PC 클라우드 동기화'}
+                </div>
+                <div className="text-[10px] text-gray-400 truncate">
+                  {cloudConfig.token
+                    ? `${cloudConfig.username || 'GitHub'} · 백업/불러오기`
+                    : 'GitHub 저장 · 백업 · 링크공유'}
+                </div>
+              </div>
+            </div>
+            <span
+              className={`w-2 h-2 rounded-full flex-shrink-0 ${
+                cloudConfig.token ? 'bg-emerald-400' : 'bg-blue-400/60'
+              }`}
+            />
+          </button>
+
+          <p className="text-[10px] text-gray-500 leading-relaxed px-0.5">
+            파일(.txt/.md/.json)을 화면에 드래그해도 보관함에 자동 저장됩니다.
           </p>
         </div>
       </aside>
@@ -266,13 +443,14 @@ export const EditorView: React.FC<EditorViewProps> = ({
               type="file"
               ref={fileInputRef}
               onChange={handleFileUpload}
-              accept=".txt,.md"
+              accept=".txt,.md,.json"
+              multiple
               className="hidden"
             />
             <button
               onClick={() => fileInputRef.current?.click()}
               className="flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors whitespace-nowrap"
-              title="텍스트 파일 불러오기"
+              title="대본 파일(.txt, .md) 여러 개 일괄 추가 또는 백업(.json) 복원"
             >
               <Upload className="w-3.5 h-3.5" />
               <span className="hidden xl:inline">파일 불러오기</span>
@@ -281,14 +459,38 @@ export const EditorView: React.FC<EditorViewProps> = ({
             <button
               onClick={handleFileDownload}
               className="flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors whitespace-nowrap"
-              title="텍스트 파일로 저장"
+              title="현재 대본을 텍스트 파일(.txt)로 저장"
             >
               <Download className="w-3.5 h-3.5" />
               <span className="hidden xl:inline">파일 저장</span>
             </button>
 
+            {/* Cloud Sync / Backup Button */}
+            <button
+              onClick={() => onOpenCloudSync('cloud')}
+              className={`flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+                cloudConfig.token
+                  ? 'bg-emerald-900/40 hover:bg-emerald-800/50 border-emerald-500/60 text-emerald-200'
+                  : 'bg-blue-900/30 hover:bg-blue-800/40 border-blue-500/50 text-blue-200'
+              }`}
+              title="다른 PC에서도 대본 불러오기 (GitHub 클라우드 동기화 · 전체 백업)"
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">클라우드 · 백업</span>
+            </button>
+
+            {/* Quick Share Link Button */}
+            <button
+              onClick={() => onOpenCloudSync('share')}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors whitespace-nowrap"
+              title="현재 대본을 다른 PC로 보내는 공유 링크(URL) 복사"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span className="hidden 2xl:inline">공유 링크</span>
+            </button>
+
             {/* Settings Quick Status */}
-            <div className="hidden xl:flex items-center gap-2 px-3 py-1.5 bg-gray-800/60 rounded-lg border border-gray-700/60 text-xs text-gray-400 whitespace-nowrap">
+            <div className="hidden 2xl:flex items-center gap-2 px-3 py-1.5 bg-gray-800/60 rounded-lg border border-gray-700/60 text-xs text-gray-400 whitespace-nowrap">
               <span className="flex items-center gap-1">
                 <Mic className={`w-3.5 h-3.5 ${settings.voiceTracking ? 'text-blue-400' : 'text-gray-500'}`} />
                 <span>{settings.voiceTracking ? '음성추적 ON' : '일반스크롤'}</span>

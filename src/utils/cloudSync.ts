@@ -1,0 +1,512 @@
+import { CloudSyncConfig, PrompterBackupPayload, PrompterSettings, Script } from '../types';
+
+export const CLOUD_GIST_FILENAME = 'smart-teleprompter-backup.json';
+export const CLOUD_GIST_DESCRIPTION = '[Smart Teleprompter] 클라우드 대본 보관함';
+const CLOUD_CONFIG_STORAGE_KEY = 'prompter_cloud_sync_config';
+
+export const DEFAULT_CLOUD_CONFIG: CloudSyncConfig = {
+  token: '',
+  gistId: null,
+  username: null,
+  autoSync: false,
+  lastSyncedAt: null,
+};
+
+export function loadCloudSyncConfig(): CloudSyncConfig {
+  try {
+    const raw = localStorage.getItem(CLOUD_CONFIG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        ...DEFAULT_CLOUD_CONFIG,
+        ...parsed,
+      };
+    }
+  } catch (e) {}
+  return { ...DEFAULT_CLOUD_CONFIG };
+}
+
+export function saveCloudSyncConfig(config: CloudSyncConfig): void {
+  try {
+    localStorage.setItem(CLOUD_CONFIG_STORAGE_KEY, JSON.stringify(config));
+  } catch (e) {
+    console.warn('Failed to save cloud sync config:', e);
+  }
+}
+
+export function clearCloudSyncConfig(): void {
+  try {
+    localStorage.removeItem(CLOUD_CONFIG_STORAGE_KEY);
+  } catch (e) {}
+}
+
+/**
+ * 두 대본 목록을 지능적으로 병합합니다.
+ * - 동일한 ID가 있으면 updatedAt이 더 최신인 버전을 선택
+ * - ID가 달라도 제목과 내용이 완전히 같으면 중복 생성 방지
+ */
+export function mergeScripts(localScripts: Script[], incomingScripts: Script[]): {
+  merged: Script[];
+  addedCount: number;
+  updatedCount: number;
+} {
+  const byId = new Map<string, Script>();
+  const contentSignatures = new Set<string>();
+
+  localScripts.forEach((s) => {
+    byId.set(s.id, s);
+    contentSignatures.add(`${s.title.trim()}::${s.content}`);
+  });
+
+  let addedCount = 0;
+  let updatedCount = 0;
+
+  incomingScripts.forEach((incoming) => {
+    if (!incoming || typeof incoming.content !== 'string') return;
+    const normalized: Script = {
+      id: incoming.id || `script-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      title: typeof incoming.title === 'string' && incoming.title.trim() ? incoming.title : '제목 없음',
+      content: incoming.content,
+      updatedAt: typeof incoming.updatedAt === 'number' ? incoming.updatedAt : Date.now(),
+    };
+
+    const existing = byId.get(normalized.id);
+    if (existing) {
+      if (normalized.updatedAt > existing.updatedAt && normalized.content !== existing.content) {
+        byId.set(normalized.id, normalized);
+        updatedCount++;
+      } else if (normalized.updatedAt > existing.updatedAt && normalized.title !== existing.title) {
+        byId.set(normalized.id, normalized);
+        updatedCount++;
+      }
+      return;
+    }
+
+    const sig = `${normalized.title.trim()}::${normalized.content}`;
+    if (contentSignatures.has(sig)) {
+      return;
+    }
+
+    byId.set(normalized.id, normalized);
+    contentSignatures.add(sig);
+    addedCount++;
+  });
+
+  const merged = Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return { merged, addedCount, updatedCount };
+}
+
+/**
+ * 전체 대본 + 설정 백업 객체 생성
+ */
+export function createBackupPayload(
+  scripts: Script[],
+  settings?: PrompterSettings
+): PrompterBackupPayload {
+  return {
+    version: 1,
+    exportedAt: Date.now(),
+    scripts,
+    settings,
+  };
+}
+
+/**
+ * JSON 문자열에서 백업 페이로드 파싱 및 유효성 검증
+ */
+export function parseBackupJson(jsonText: string): PrompterBackupPayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    throw new Error('올바른 JSON 백업 파일 형식이 아닙니다.');
+  }
+
+  // 배열 단독 형식도 호환 지원
+  if (Array.isArray(parsed)) {
+    const validScripts = sanitizeScriptArray(parsed);
+    if (validScripts.length === 0) {
+      throw new Error('백업 파일에 유효한 대본 데이터가 없습니다.');
+    }
+    return {
+      version: 1,
+      exportedAt: Date.now(),
+      scripts: validScripts,
+    };
+  }
+
+  if (parsed && typeof parsed === 'object' && Array.isArray((parsed as PrompterBackupPayload).scripts)) {
+    const obj = parsed as PrompterBackupPayload;
+    const validScripts = sanitizeScriptArray(obj.scripts);
+    if (validScripts.length === 0) {
+      throw new Error('백업 파일에 유효한 대본 데이터가 없습니다.');
+    }
+    return {
+      version: typeof obj.version === 'number' ? obj.version : 1,
+      exportedAt: typeof obj.exportedAt === 'number' ? obj.exportedAt : Date.now(),
+      scripts: validScripts,
+      settings: obj.settings && typeof obj.settings === 'object' ? obj.settings : undefined,
+    };
+  }
+
+  throw new Error('스마트 프롬프터 백업 파일 형식이 아닙니다.');
+}
+
+function sanitizeScriptArray(items: unknown[]): Script[] {
+  const result: Script[] = [];
+  items.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const s = item as Partial<Script>;
+    if (typeof s.content !== 'string') return;
+    result.push({
+      id: typeof s.id === 'string' && s.id.trim() ? s.id : `imported-${Date.now()}-${idx}`,
+      title: typeof s.title === 'string' && s.title.trim() ? s.title : `불러온 대본 ${idx + 1}`,
+      content: s.content,
+      updatedAt: typeof s.updatedAt === 'number' ? s.updatedAt : Date.now(),
+    });
+  });
+  return result;
+}
+
+/**
+ * 전체 대본 + 설정을 .json 백업 파일로 다운로드
+ */
+export function downloadBackupFile(scripts: Script[], settings?: PrompterSettings): void {
+  const payload = createBackupPayload(scripts, settings);
+  const now = new Date();
+  const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+    now.getDate()
+  ).padStart(2, '0')}`;
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `스마트프롬프터_전체백업_${ymd}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// =========================================================================
+// GitHub Private Gist 클라우드 동기화 API
+// =========================================================================
+
+function githubHeaders(token: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token.trim()}`,
+    Accept: 'application/vnd.github+json',
+    'Content-Type': 'application/json',
+  };
+}
+
+/**
+ * GitHub Personal Access Token 유효성 검증 및 사용자 정보 조회
+ */
+export async function verifyGitHubToken(token: string): Promise<{ username: string }> {
+  const cleanToken = token.trim();
+  if (!cleanToken) {
+    throw new Error('GitHub 토큰을 입력해 주세요.');
+  }
+
+  const res = await fetch('https://api.github.com/user', {
+    method: 'GET',
+    headers: githubHeaders(cleanToken),
+  });
+
+  if (res.status === 401) {
+    throw new Error('토큰이 유효하지 않거나 만료되었습니다. 새 토큰을 발급받아 입력해 주세요.');
+  }
+  if (res.status === 403) {
+    throw new Error('GitHub API 접근이 거부되었습니다. 토큰 권한(gist)을 확인해 주세요.');
+  }
+  if (!res.ok) {
+    throw new Error(`GitHub 인증 확인 실패 (HTTP ${res.status})`);
+  }
+
+  const data = await res.json();
+  return {
+    username: data.login || 'GitHub 사용자',
+  };
+}
+
+/**
+ * 사용자의 GitHub 계정에서 기존 스마트 프롬프터 클라우드 보관함 Gist를 자동 탐색
+ */
+export async function findExistingPrompterGist(token: string): Promise<string | null> {
+  const res = await fetch('https://api.github.com/gists?per_page=100', {
+    method: 'GET',
+    headers: githubHeaders(token),
+  });
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw new Error('토큰이 유효하지 않거나 만료되었습니다.');
+    }
+    throw new Error(`클라우드 보관함 목록 조회 실패 (HTTP ${res.status})`);
+  }
+
+  const gists: Array<{
+    id: string;
+    description?: string;
+    files?: Record<string, { filename?: string }>;
+  }> = await res.json();
+
+  const found = gists.find(
+    (g) =>
+      g.files &&
+      Object.prototype.hasOwnProperty.call(g.files, CLOUD_GIST_FILENAME)
+  );
+
+  return found ? found.id : null;
+}
+
+/**
+ * 현재 대본 및 설정을 GitHub 비공개(Private) Gist에 저장/업데이트
+ */
+export async function uploadToGitHubGist(
+  token: string,
+  gistId: string | null,
+  payload: PrompterBackupPayload
+): Promise<{ gistId: string; syncedAt: number }> {
+  const cleanToken = token.trim();
+  const body = JSON.stringify({
+    description: CLOUD_GIST_DESCRIPTION,
+    public: false,
+    files: {
+      [CLOUD_GIST_FILENAME]: {
+        content: JSON.stringify(payload, null, 2),
+      },
+    },
+  });
+
+  // 기존 Gist가 있으면 PATCH 시도, 없으면 생성(POST)
+  let targetGistId = gistId;
+  if (!targetGistId) {
+    targetGistId = await findExistingPrompterGist(cleanToken);
+  }
+
+  if (targetGistId) {
+    const patchRes = await fetch(`https://api.github.com/gists/${targetGistId}`, {
+      method: 'PATCH',
+      headers: githubHeaders(cleanToken),
+      body,
+    });
+
+    if (patchRes.ok) {
+      return { gistId: targetGistId, syncedAt: Date.now() };
+    }
+    // 삭제된 Gist(404)인 경우 새로 생성하도록 폴백
+    if (patchRes.status !== 404) {
+      if (patchRes.status === 401 || patchRes.status === 403) {
+        throw new Error('GitHub 토큰에 gist 쓰기 권한이 없습니다. 토큰 생성 시 [gist] 항목을 체크해 주세요.');
+      }
+      throw new Error(`클라우드 저장 실패 (HTTP ${patchRes.status})`);
+    }
+  }
+
+  const createRes = await fetch('https://api.github.com/gists', {
+    method: 'POST',
+    headers: githubHeaders(cleanToken),
+    body,
+  });
+
+  if (!createRes.ok) {
+    if (createRes.status === 401 || createRes.status === 403) {
+      throw new Error('GitHub 토큰에 gist 생성 권한이 없습니다. 토큰 생성 시 [gist] 항목을 체크해 주세요.');
+    }
+    throw new Error(`클라우드 보관함 생성 실패 (HTTP ${createRes.status})`);
+  }
+
+  const created = await createRes.json();
+  return {
+    gistId: created.id,
+    syncedAt: Date.now(),
+  };
+}
+
+/**
+ * GitHub 비공개 Gist에서 저장된 대본 및 설정 불러오기
+ */
+export async function downloadFromGitHubGist(
+  token: string,
+  gistId: string | null
+): Promise<{ gistId: string; payload: PrompterBackupPayload }> {
+  const cleanToken = token.trim();
+  let targetGistId = gistId;
+
+  if (!targetGistId) {
+    targetGistId = await findExistingPrompterGist(cleanToken);
+  }
+
+  if (!targetGistId) {
+    throw new Error('아직 클라우드에 저장된 대본 보관함이 없습니다. 먼저 [클라우드에 저장]을 눌러 백업해 주세요.');
+  }
+
+  const res = await fetch(`https://api.github.com/gists/${targetGistId}`, {
+    method: 'GET',
+    headers: githubHeaders(cleanToken),
+  });
+
+  if (res.status === 404) {
+    throw new Error('연결된 클라우드 보관함을 찾을 수 없습니다. 다시 연결하거나 새로 저장해 주세요.');
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw new Error('GitHub 토큰 인증에 실패했습니다. 토큰을 다시 확인해 주세요.');
+  }
+  if (!res.ok) {
+    throw new Error(`클라우드 불러오기 실패 (HTTP ${res.status})`);
+  }
+
+  const gist = await res.json();
+  const file = gist.files?.[CLOUD_GIST_FILENAME];
+  if (!file) {
+    throw new Error('클라우드 보관함에 대본 파일이 존재하지 않습니다.');
+  }
+
+  let contentText: string = file.content || '';
+  if (file.truncated && file.raw_url) {
+    const rawRes = await fetch(file.raw_url);
+    if (!rawRes.ok) {
+      throw new Error('대용량 클라우드 대본 파일 다운로드에 실패했습니다.');
+    }
+    contentText = await rawRes.text();
+  }
+
+  const payload = parseBackupJson(contentText);
+  return {
+    gistId: targetGistId,
+    payload,
+  };
+}
+
+// =========================================================================
+// 로그인 없는 URL 공유 링크 인코딩 / 디코딩 (CompressionStream + Base64URL)
+// =========================================================================
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(base64url: string): Uint8Array {
+  const base64 = base64url.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = base64.length % 4 === 0 ? '' : '='.repeat(4 - (base64.length % 4));
+  const binary = atob(base64 + pad);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function compressBytes(input: Uint8Array): Promise<Uint8Array> {
+  const cs = new CompressionStream('deflate-raw');
+  const writer = cs.writable.getWriter();
+  const safeCopy = new Uint8Array(input.byteLength);
+  safeCopy.set(input);
+
+  // Chromium Web Streams 백프레셔 데드락 방지를 위해 읽기(Response)를 먼저 시작한 뒤 쓰기/닫기 실행
+  const readPromise = new Response(cs.readable).arrayBuffer();
+  await writer.write(safeCopy);
+  await writer.close();
+
+  const buffer = await readPromise;
+  return new Uint8Array(buffer);
+}
+
+async function decompressBytes(input: Uint8Array): Promise<Uint8Array> {
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const safeCopy = new Uint8Array(input.byteLength);
+  safeCopy.set(input);
+
+  const readPromise = new Response(ds.readable).arrayBuffer();
+  await writer.write(safeCopy);
+  await writer.close();
+
+  const buffer = await readPromise;
+  return new Uint8Array(buffer);
+}
+
+/**
+ * 단일 대본을 압축된 URL 해시 공유 링크(#share=...)로 변환
+ */
+export async function encodeScriptToShareUrl(
+  script: Pick<Script, 'title' | 'content'>,
+  baseUrl?: string
+): Promise<{ url: string; tooLongWarning: boolean }> {
+  const json = JSON.stringify({ t: script.title, c: script.content });
+  const rawBytes = new TextEncoder().encode(json);
+
+  let prefix = 'u.';
+  let payloadBytes: Uint8Array = rawBytes;
+
+  if (typeof CompressionStream !== 'undefined') {
+    try {
+      const compressed = await compressBytes(rawBytes);
+      if (compressed.length < rawBytes.length) {
+        prefix = 'z.';
+        payloadBytes = compressed;
+      }
+    } catch {
+      // Fallback to uncompressed UTF-8
+    }
+  }
+
+  const encoded = prefix + bytesToBase64Url(payloadBytes);
+  const originBase =
+    baseUrl ||
+    (typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}`
+      : 'https://jwlee5499-netizen.github.io/smart-teleprompter/');
+
+  const url = `${originBase}#share=${encoded}`;
+  return {
+    url,
+    tooLongWarning: url.length > 24000,
+  };
+}
+
+/**
+ * URL 해시(#share=...)에서 공유된 대본 복원
+ */
+export async function decodeScriptFromShareHash(
+  hash: string
+): Promise<{ title: string; content: string } | null> {
+  if (!hash || !hash.includes('share=')) return null;
+  const match = hash.match(/share=([a-zA-Z0-9._-]+)/);
+  if (!match || !match[1]) return null;
+
+  const token = match[1];
+  let bytes: Uint8Array;
+
+  if (token.startsWith('z.')) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('현재 브라우저에서는 압축된 공유 링크를 열 수 없습니다. 최신 Chrome 또는 Edge를 사용해 주세요.');
+    }
+    const compressed = base64UrlToBytes(token.slice(2));
+    bytes = await decompressBytes(compressed);
+  } else if (token.startsWith('u.')) {
+    bytes = base64UrlToBytes(token.slice(2));
+  } else {
+    return null;
+  }
+
+  const json = new TextDecoder().decode(bytes);
+  const parsed = JSON.parse(json);
+  if (!parsed || typeof parsed.c !== 'string') {
+    throw new Error('공유 링크의 대본 형식이 올바르지 않습니다.');
+  }
+
+  return {
+    title: typeof parsed.t === 'string' && parsed.t.trim() ? parsed.t : '공유받은 대본',
+    content: parsed.c,
+  };
+}
