@@ -293,16 +293,24 @@ export interface SpeakerDetectionOptions {
 }
 
 const NON_SPEAKER_LABELS = new Set([
-  // 문서 메타데이터 / 방송 큐시트 항목
+  // 문서 메타데이터 / 방송 큐시트 / 삽입(비발화) 항목
   '참고', '참고사항', '주의', '주의사항', '유의', '유의사항', '예시', '예', '사례',
   '시간', '장소', '일시', '날짜', '제목', '부제', '주제', '소주제', '제목없음',
   '내용', '목차', '요약', '결론', '배경', '포인트', '핵심', '팁', 'tip', 'note', '메모', '비고',
   '대상', '목적', '목표', '개요', '구성', '순서', '분량', '러닝타임', '예상시간', '번호', '순번', '구분', '대사', '멘트',
   'http', 'https', 'url', 'link', '링크', '출처', '자료',
-  '자막', '화면', '자료화면', '인서트', '영상', '오디오', '음향', '효과음', '배경음', '음악',
-  'bgm', 'sfx', 'cg', 'vcr', 'vtr', 'pip', '카메라', '조명', '무대', '연출', '지문', '장면', '씬', 'scene', 'cut', '컷',
-  '오프닝', '인트로', '본론', '클로징', '아웃트로', '엔딩', '코너', '파트', '섹션', '챕터', '항목',
-  '웃음', '박수', '침묵', '정적', '잠시멈춤', '잠시후', '함께', '일동', '화면전환', '효과', '전환', '끝', '마무리',
+  '자막', '하단자막', '상단자막', '전체자막', '타이틀', '타이틀자막', '자막삽입',
+  '화면', '자료화면', '자료영상', '자료사진', '참고화면', '화면전환', '화면설명', '인서트', '인써트', 'insert', 'ins',
+  '인서트영상', '인써트영상', '인서트화면', '인써트화면',
+  '영상', '동영상', '클립', 'clip', '예고', '예고편', '하이라이트', '브릿지', '브리지', 'bridge', '범퍼', 'bumper', '크레딧', '엔딩크레딧',
+  '오디오', '음향', '사운드', 'sound', 'audio', '효과음', '배경음', '배경음악', '음악', '징글', 'jingle',
+  'bgm', '비지엠', 'sfx', 'se', 'cg', '씨지', '그래픽', '도표', '그래프', '이미지', '사진', '슬라이드', 'ppt', '피피티', '캡처',
+  'vcr', 'vtr', 'pip', '카메라', 'cam', '풀샷', '바스트샷', '클로즈업', '조명', '무대', '세트', '소품', '연출', '지문',
+  '큐', 'cue', '장면', '씬', 'scene', 'cut', '컷', 's#', '페이드인', '페이드아웃', '디졸브', '암전', '블랙아웃',
+  '오프닝', 'opening', '인트로', 'intro', '프롤로그', 'prologue',
+  '바디', 'body', '본론', '본문', '메인', 'main', '전개', '코너', '파트', 'part', '섹션', 'section', '챕터', 'chapter', '항목',
+  '클로징', 'closing', '아웃트로', 'outro', '엔딩', 'ending', '에필로그', 'epilogue',
+  '웃음', '박수', '침묵', '정적', '잠시멈춤', '잠시후', '함께', '일동', '효과', '전환', '끝', '마무리', 'end', 'fin',
   // 문장 시작 머릿말 / 개요 소제목 (발표자 오인 차단)
   '첫째', '둘째', '셋째', '넷째', '다섯째', '첫번째', '두번째', '세번째', '네번째', '다섯번째',
   '장점', '단점', '특징', '이유', '원인', '결과', '방법', '해결', '해결책', '대안', '전략', '원칙',
@@ -312,6 +320,133 @@ const NON_SPEAKER_LABELS = new Set([
   '안내', '공지', '알림', '경고', '필수', '선택', '기타', '추가', '보충', '설명', '요점', '핵심포인트',
   '결론적으로', '요약하면', '정리하면', '예를들어', '참고로', '중요', '강조', '요약정리',
 ]);
+
+/**
+ * 실제 발표자의 발화가 아닌 중간 삽입 텍스트(인트로/바디/인써트/자막/자료화면/VCR/BGM 등) 키워드 목록
+ */
+const NON_SPOKEN_INSERT_KEYWORDS = new Set([
+  '인트로', 'intro', '오프닝', 'opening', '프롤로그', 'prologue',
+  '바디', 'body', '본론', '본문', '메인', 'main', '전개',
+  '아웃트로', 'outro', '클로징', 'closing', '엔딩', 'ending', '에필로그', 'epilogue', '마무리', '끝', 'end', 'fin',
+  '인써트', '인서트', 'insert', 'ins', '인써트영상', '인서트영상', '인써트화면', '인서트화면',
+  '자료화면', '자료영상', '자료사진', '자료', '참고화면', '참고자료', '화면', '화면전환', '화면구성', '화면설명',
+  '자막', '하단자막', '상단자막', '전체자막', '타이틀', '타이틀자막', '자막삽입',
+  'cg', '씨지', '그래픽', '도표', '그래프', '이미지', '사진', '슬라이드', 'ppt', '피피티', '캡처',
+  '영상', '동영상', 'vcr', 'vtr', 'pip', '클립', 'clip', '예고', '예고편', '하이라이트',
+  '브릿지', '브리지', 'bridge', '범퍼', 'bumper', '크레딧', '엔딩크레딧', '타이틀롤',
+  '음향', '오디오', 'audio', '사운드', 'sound', 'bgm', '비지엠', '배경음', '배경음악', '음악', '효과음', 'sfx', 'se', '징글', 'jingle',
+  '카메라', 'cam', '풀샷', '바스트샷', '클로즈업', '조명', '무대', '세트', '소품', '동선', '연출', '지문',
+  '큐', 'cue', '컷', 'cut', '씬', 'scene', '장면', 's#', '페이드인', '페이드아웃', '디졸브', '암전', '블랙아웃',
+  '코너', '파트', 'part', '섹션', 'section', '챕터', 'chapter', '스텝', 'step',
+  '제목', '부제', '주제', '소주제', '일시', '날짜', '시간', '장소', '출연', '출연자', '출연진', '등장인물', '참석자', '비고', '메모', '참고', '주의', '주의사항', '유의사항',
+]);
+
+const SPOKEN_POLITE_ENDING_REGEX =
+  /(?:니다|해요|세요|예요|에요|까요|죠|네요|거든요|잖아요|할게요|볼까요|군요|나요|어요|아요)[.?!]?$/;
+
+/**
+ * 한 줄 전체가 "(웃음)", "(박수)", "(잠시 멈춤)" 같은 짧은 연기 지문인지 판별
+ * (이 줄 자체는 색상을 입히지 않되, 같은 발표자의 다음 대사 색상은 유지)
+ */
+export function isInlineActingBeatLine(cleanLine: string): boolean {
+  const trimmed = cleanLine.trim();
+  if (!trimmed || trimmed.length > 16) return false;
+  if (!/^\([^()]{1,14}\)$/.test(trimmed)) return false;
+  const inner = trimmed.slice(1, -1).trim();
+  if (/(?:인써트|인서트|자료|화면|영상|vcr|vtr|자막|bgm|음악|효과음|cg|슬라이드|ppt|클립|전환|암전|인트로|바디|아웃트로|오프닝|클로징)/i.test(inner)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 실제 발표자가 말하는 대사가 아니라 중간에 삽입되는 구역/연출/인써트 텍스트인지 판별
+ * (예: "인트로", "바디 1", "인써트: 현장 영상 15초", "[자료화면]", "자막: ...", "BGM: ...", "---")
+ */
+export function isInsertedNonSpokenCueLine(rawCleanLine: string): boolean {
+  const trimmed = rawCleanLine.trim();
+  if (!trimmed) return false;
+
+  // 1) 구분선(---, ===, ***) 또는 순수 타임코드/소요시간
+  if (/^[-=_*·•~]{2,}$/.test(trimmed)) return true;
+  if (/^(?:[\[\(]?\d{1,2}:\d{2}(?::\d{2})?[\]\)]?(?:\s*[~\-]\s*[\[\(]?\d{1,2}:\d{2}(?::\d{2})?[\]\)]?)?|\d+\s*(?:초|분))$/.test(trimmed)) {
+    return true;
+  }
+
+  // 2) ※ 제작진 참고/지시 표시
+  if (/^※/.test(trimmed)) return true;
+
+  // 3) 짧은 연기 지문 (웃음)/(박수)은 별도 처리 (발화 흐름 유지)
+  if (isInlineActingBeatLine(trimmed)) return false;
+
+  // 4) 줄 전체가 괄호로 감싸인 연출/자료화면/인써트 지문: (자료화면 제시 15초), [인써트 영상], <자막>, 【VCR】
+  if (/^(?:\([^()]+\)|\[[^\[\]]+\]|【[^【】]+】|<[^<>]+>|《[^《》]+》|「[^「」]+」|『[^『』]+』)$/.test(trimmed)) {
+    return true;
+  }
+
+  // 선행 타임코드·글머리 기호·번호 제거 후 키워드 검사
+  const stripped = trimmed
+    .replace(/^(?:[\[\(]?\d{1,2}:\d{2}(?::\d{2})?[\]\)]?)\s+/, '')
+    .replace(/^[▶▷▸●○■□◆◇▪•★☆\-\*]+\s*/, '')
+    .replace(/^(?:#?\d{1,3}[.)])\s*/, '')
+    .trim();
+
+  if (!stripped) return false;
+
+  // 5) 순수 구역/단계 표기: "1부", "2장", "Part 1", "Scene 2", "S#1"
+  if (isTimeOrSectionLabel(stripped)) return true;
+
+  // 6) 괄호 접두사 형태: "[인써트] 현장 영상 15초", "(자료화면) 2026년 통계", "<자막> ..."
+  const bracketLead = stripped.match(/^[\[\(\【\<\《\「『]([^\]\)\】\>\》\」』\r\n]{1,18})[\]\)\】\>\》\」』]\s*(.*)$/);
+  if (bracketLead) {
+    const innerKey = normalizeSpeakerKey(bracketLead[1]).replace(/\d+$/, '');
+    if (NON_SPOKEN_INSERT_KEYWORDS.has(innerKey)) {
+      return true;
+    }
+  }
+
+  // 7) 단독 비발화 삽입 키워드 (+ 선택적 번호/영문 태그): "인트로", "바디", "바디 1", "인써트", "인써트 2", "VCR 1"
+  const standaloneCue = stripped.match(/^([가-힣a-zA-Z#]+)(?:\s*[-#]?\s*(?:\d{1,3}|[a-zA-Z]))?\.?$/);
+  if (standaloneCue) {
+    const kwKey = standaloneCue[1].toLowerCase();
+    if (NON_SPOKEN_INSERT_KEYWORDS.has(kwKey)) {
+      return true;
+    }
+  }
+
+  // 8) 비발화 삽입 키워드 + 명확한 구분자(: / - / | / > / → / 탭): "인써트: 현장 인터뷰", "바디 - 핵심 변화", "자막: ..."
+  const delimCue = stripped.match(
+    /^([가-힣a-zA-Z#]+(?:\s*\d{1,3})?)\s*(?:[:：]|->|→|⇒|\t+|\s+[\/|–—>-]\s+)\s*(.*)$/
+  );
+  if (delimCue) {
+    const kwKey = delimCue[1].replace(/\s*\d{1,3}$/, '').replace(/\s+/g, '').toLowerCase();
+    if (NON_SPOKEN_INSERT_KEYWORDS.has(kwKey)) {
+      return true;
+    }
+  }
+
+  // 9) 비발화 삽입 키워드 + 짧은 연출/미디어 구문 (발화 종결어미 없는 28자 이하):
+  // 예: "인써트 영상 15초", "인트로 타이틀 노출", "바디 파트 시작", "자료화면 삽입"
+  const spaceCue = stripped.match(/^([가-힣a-zA-Z#]+)(?:\s*\d{1,3})?\s+(.+)$/);
+  if (spaceCue && stripped.length <= 28 && !SPOKEN_POLITE_ENDING_REGEX.test(stripped)) {
+    const kwKey = spaceCue[1].toLowerCase();
+    if (NON_SPOKEN_INSERT_KEYWORDS.has(kwKey)) {
+      return true;
+    }
+  }
+
+  // 10) 방송 연출 동사/명사 종결 문구: "... 영상 삽입", "... 자료화면 재생", "... 화면 전환"
+  if (
+    !SPOKEN_POLITE_ENDING_REGEX.test(stripped) &&
+    /(?:영상|화면|자막|클립|사진|도표|그래프|음악|효과음|자료|타이틀)\s*(?:삽입|재생|노출|표시|전환|제시|인써트|인서트|종료|시작)[.]?$/.test(
+      stripped
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
 
 const HEADING_SUFFIX_REGEX =
   /(?:사항|방법|이유|포인트|전략|사례|내용|단계|목표|결과|효과|조건|기준|원칙|문제점|주의점|핵심|요약|정리|개요|특징|장점|단점|비교|분석|설명|안내|방안|방향|현황|배경|목적|일정|순서)$/;
@@ -1213,25 +1348,43 @@ export function unifySpeakerColorsInScript(
 
   const rawLines = text.split('\n');
   let activeSpeakerTag: string | undefined;
+  let consecutiveBlanks = 0;
 
   const updatedLines = rawLines.map((rawLine, idx) => {
     const trimmed = rawLine.trim();
     if (!trimmed) {
+      consecutiveBlanks++;
+      if (consecutiveBlanks >= 2) {
+        activeSpeakerTag = undefined;
+      }
       return rawLine;
     }
-
-    if (castHeaderLineIndices.has(idx)) {
-      activeSpeakerTag = undefined;
-      return rawLine;
-    }
+    consecutiveBlanks = 0;
 
     const { rest } = extractLeadingLineColor(trimmed);
     const cleanCheck = rest.replace(/\{([^/}]+)\}/g, '').replace(/\{\/[^}]*\}/g, '').trim();
     const matched = lineMatches.get(idx);
 
+    if (castHeaderLineIndices.has(idx)) {
+      activeSpeakerTag = undefined;
+      return rest;
+    }
+
     if (/^#{1,3}\s+/.test(cleanCheck) || (!matched && /^\[([^\]]+)\]$/.test(cleanCheck))) {
       activeSpeakerTag = undefined;
-      return rawLine;
+      return rest;
+    }
+
+    // 실제 발표자 발화가 아닌 중간 삽입 텍스트(인트로/바디/인써트/자막/자료화면 등)는
+    // 색상을 부여하지 않고 기존에 잘못 붙은 색상 태그도 제거하며, 이후 삽입 설명줄로 색상이 번지지 않게 끊음
+    if (!matched && isInsertedNonSpokenCueLine(cleanCheck)) {
+      activeSpeakerTag = undefined;
+      return rest;
+    }
+
+    // 발표자 대사 중간의 짧은 연기 지문 (웃음)/(박수)은 색상을 빼되 다음 대사의 화자 색상은 유지
+    if (!matched && isInlineActingBeatLine(cleanCheck)) {
+      return rest;
     }
 
     if (matched) {
@@ -1245,12 +1398,13 @@ export function unifySpeakerColorsInScript(
       return `{${targetTag}} ${withoutLeadingTag}`;
     }
 
-    // 발표자 아래 이어지는 대사 줄도 같은 색상으로 통일
+    // 실제 발표자 아래 이어지는 발화 대사 줄만 같은 색상으로 통일
     if (activeSpeakerTag) {
       return `{${activeSpeakerTag}} ${rest}`;
     }
 
-    return rawLine;
+    // 발표자 발화 구간 밖(대본 상단 메타정보 또는 인트로/바디/인써트 아래 삽입 설명)은 색깔 표시 없이 유지
+    return rest;
   });
 
   return updatedLines.join('\n');
@@ -1293,11 +1447,12 @@ export function tokenizeScript(
   rawLines.forEach((rawLineText, rawIdx) => {
     let workingLine = rawLineText.trim();
 
-    // 빈 줄 처리 (같은 화자의 다문단 대사가 빈 줄로 나뉘어도 화자 색상을 유지; 단, 빈 줄 2개 이상이면 pending 배지만 초기화)
+    // 빈 줄 처리 (빈 줄 2개 이상 연속 시 발표자 연속 색상도 초기화하여 삽입 구간 색상 번짐 방지)
     if (!workingLine) {
       consecutiveBlankLines++;
       if (consecutiveBlankLines > 1) {
         pendingSpeakerLabel = undefined;
+        activeContinuationSpeakerColor = undefined;
       }
       lines.push({
         lineIndex: lineCounter++,
@@ -1361,15 +1516,27 @@ export function tokenizeScript(
         rawText: rawLineText,
         isChapterHeading: true,
         chapterTitle: chapterTitle,
-        color: lineDefaultColor,
+        color: undefined,
       });
       return;
     }
 
-    // 출연자 목록 헤더 줄("출연자: 김철수, 이영희")은 화자 색상을 물려주지 않음
-    if (castHeaderLineIndices.has(rawIdx)) {
+    // 2-B. 비발화 삽입 텍스트 판별 (인트로, 바디, 인써트, 자막, 자료화면, VCR, BGM, 출연자 목록 등)
+    const isCastHeader = castHeaderLineIndices.has(rawIdx);
+    const isNonSpokenCue =
+      !matchedSpeaker && (isCastHeader || isInsertedNonSpokenCueLine(cleanForChapterCheck));
+    const isActingBeat = !matchedSpeaker && !isNonSpokenCue && isInlineActingBeatLine(cleanForChapterCheck);
+    let isNonSpokenInsertLine = false;
+
+    if (isNonSpokenCue) {
       activeContinuationSpeakerColor = undefined;
       pendingSpeakerLabel = undefined;
+      lineDefaultColor = undefined;
+      isNonSpokenInsertLine = true;
+    } else if (isActingBeat) {
+      // 짧은 연기 지문 (웃음)/(박수)은 자체 색상 없이 표시하되 다음 대사의 발표자 색상은 유지
+      lineDefaultColor = undefined;
+      isNonSpokenInsertLine = true;
     }
 
     // 3. 발표자(화자) 이름 추출 및 같은 발표자 자동 동일 색상 적용
@@ -1409,7 +1576,7 @@ export function tokenizeScript(
 
       pendingSpeakerLabel = undefined;
       workingLine = matchedSpeaker.restText;
-    } else {
+    } else if (!isNonSpokenInsertLine) {
       if (pendingSpeakerLabel) {
         lineSpeakerLabel = pendingSpeakerLabel;
         pendingSpeakerLabel = undefined;
@@ -1417,6 +1584,11 @@ export function tokenizeScript(
       if (!lineDefaultColor && activeContinuationSpeakerColor) {
         lineDefaultColor = activeContinuationSpeakerColor;
         speakerColor = activeContinuationSpeakerColor;
+      } else if (!activeContinuationSpeakerColor && speakers.length > 0 && !hasClosingTagInLine) {
+        // 발표자 구간 밖(인트로/바디/인써트 아래 삽입 설명 등)에는 발표자 색상을 입히지 않음
+        lineDefaultColor = undefined;
+        speakerColor = undefined;
+        isNonSpokenInsertLine = true;
       }
     }
 
@@ -1458,7 +1630,7 @@ export function tokenizeScript(
         }
 
         const trimmedWord = wordText.trim();
-        const wordColor = activeInlineColor;
+        const wordColor = isNonSpokenInsertLine ? undefined : activeInlineColor;
 
         if (resetAfterThisWord) {
           activeInlineColor = lineDefaultColor;
@@ -1522,7 +1694,8 @@ export function tokenizeScript(
         sentenceIndex: thisSentenceIdx,
         tokens: lineTokens,
         rawText: chunk,
-        color: speakerColor || lineDefaultColor,
+        isNonSpokenInsert: isNonSpokenInsertLine || undefined,
+        color: isNonSpokenInsertLine ? undefined : speakerColor || lineDefaultColor,
         speakerLabel: chunkIdx === 0 ? lineSpeakerLabel : undefined,
       };
 

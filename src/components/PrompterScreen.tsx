@@ -1072,9 +1072,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                     key={`tok-${tok.index}`}
                     ref={(el) => (tokenElementsRef.current[tok.index] = el)}
                     className={`inline-block mr-[0.32em] px-0.5 rounded ${
-                      tok.isParenthetical ? 'opacity-60 italic text-gray-400 font-normal' : 'opacity-95'
+                      tok.isParenthetical
+                        ? 'opacity-60 italic text-gray-400 font-normal'
+                        : line.isNonSpokenInsert
+                        ? 'opacity-75 font-normal'
+                        : 'opacity-95'
                     }`}
-                    style={tok.color ? { color: tok.color } : undefined}
+                    style={!line.isNonSpokenInsert && tok.color ? { color: tok.color } : undefined}
                   >
                     {tok.word}
                   </span>

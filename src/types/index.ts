@@ -50,6 +50,7 @@ export interface ScriptLine {
   rawText: string;
   isChapterHeading?: boolean;
   chapterTitle?: string;
+  isNonSpokenInsert?: boolean; // 인트로/바디/인써트/자료화면/자막 등 비발화 삽입 텍스트 여부 (색상 미적용)
   color?: string;            // 줄 기본 폰트 색상
   speakerLabel?: string;     // 토크형 촬영 화자 표시 (예: [진행자], [출연자A])
 }

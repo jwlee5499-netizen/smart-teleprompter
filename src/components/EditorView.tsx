@@ -1152,11 +1152,15 @@ export const EditorView: React.FC<EditorViewProps> = ({
                       return <div key={`prev-empty-${line.lineIndex}`} className="h-2.5" />;
                     }
 
-                    // 3) 문장 및 단어별 실제 컬러 렌더링 (줄 전체 색상 + 부분 단어 색상 + 화자 배지 모두 표시)
+                    // 3) 문장 및 단어별 실제 컬러 렌더링 (실제 발표자 대사만 컬러 부여, 인트로/바디/인써트 등 삽입글은 무색 중립 표시)
                     return (
                       <div
                         key={`prev-line-${line.lineIndex}`}
-                        className="text-lg font-semibold leading-relaxed"
+                        className={
+                          line.isNonSpokenInsert
+                            ? 'text-base font-normal leading-relaxed text-gray-300/90'
+                            : 'text-lg font-semibold leading-relaxed'
+                        }
                       >
                         {line.speakerLabel && (
                           <span
@@ -1175,9 +1179,17 @@ export const EditorView: React.FC<EditorViewProps> = ({
                           <span
                             key={`prev-tok-${tok.index}`}
                             className={`inline-block mr-1.5 ${
-                              tok.isParenthetical ? 'opacity-60 italic text-gray-400 font-normal' : ''
+                              tok.isParenthetical
+                                ? 'opacity-60 italic text-gray-400 font-normal'
+                                : line.isNonSpokenInsert
+                                ? 'text-gray-300/90 font-normal'
+                                : ''
                             }`}
-                            style={!tok.isParenthetical ? { color: tok.color || '#ffffff' } : undefined}
+                            style={
+                              !tok.isParenthetical && !line.isNonSpokenInsert
+                                ? { color: tok.color || '#ffffff' }
+                                : undefined
+                            }
                           >
                             {tok.word}
                           </span>
