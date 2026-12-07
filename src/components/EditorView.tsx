@@ -7,6 +7,7 @@ import {
   unifySpeakerColorsInScript,
 } from '../utils/speechRecognition';
 import { parseBackupJson } from '../utils/cloudSync';
+import { extractTextFromDocumentFile } from '../utils/documentParser';
 import { CloudModalTab } from './CloudSyncModal';
 import {
   Play,
@@ -235,7 +236,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     }
   };
 
-  // Process single or multiple uploaded/dropped files (.txt, .md, or .json backup)
+  // Process single or multiple uploaded/dropped files (.hwp, .hwpx, .docx, .txt, .md, or .json backup)
   const processIncomingFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
@@ -245,17 +246,23 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
+      const lowerName = file.name.toLowerCase();
       try {
-        const text = await file.text();
-        if (file.name.toLowerCase().endsWith('.json')) {
+        if (lowerName.endsWith('.doc')) {
+          throw new Error('구버전 .doc 파일은 워드에서 .docx 형식으로 저장한 뒤 불러와 주세요.');
+        }
+
+        if (lowerName.endsWith('.json')) {
+          const text = await file.text();
           const payload = parseBackupJson(text);
           onImportBackupPayload(payload);
         } else {
+          const extractedText = await extractTextFromDocumentFile(file);
           const title = file.name.replace(/\.[^/.]+$/, '') || `대본 ${i + 1}`;
           textScripts.push({
             id: `script-${now}-${i}-${Math.random().toString(36).slice(2, 6)}`,
             title,
-            content: text,
+            content: extractedText,
             updatedAt: now + i,
           });
         }
@@ -322,7 +329,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           <Upload className="w-12 h-12 text-blue-300 mb-3" />
           <p className="text-xl font-bold text-white">대본 파일을 여기에 놓으세요</p>
           <p className="text-sm text-blue-200 mt-1">
-            여러 개의 .txt / .md 대본 파일 또는 .json 전체 백업 파일을 한꺼번에 저장할 수 있습니다
+            한글(.hwp/.hwpx), 워드(.docx), 텍스트(.txt/.md) 대본 파일 또는 백업(.json)을 한꺼번에 저장할 수 있습니다
           </p>
         </div>
       )}
@@ -351,7 +358,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
             <button
               onClick={() => fileInputRef.current?.click()}
               className="flex items-center gap-1 text-xs text-emerald-400 hover:text-emerald-300 font-medium px-2 py-1 rounded-md hover:bg-emerald-950/40 transition-colors"
-              title="미리 받아둔 .txt / .md 대본 파일 여러 개를 한꺼번에 보관함에 추가"
+              title="한글(.hwp/.hwpx), 워드(.docx), 텍스트(.txt/.md) 대본 파일 여러 개를 한꺼번에 보관함에 추가"
             >
               <Upload className="w-3.5 h-3.5" />
               <span>파일 추가</span>
@@ -475,7 +482,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           </button>
 
           <p className="text-[10px] text-gray-500 leading-relaxed px-0.5">
-            파일(.txt/.md/.json)을 화면에 드래그해도 보관함에 자동 저장됩니다.
+            한글(.hwp/.hwpx), 워드(.docx), .txt, .json 파일을 화면에 드래그해도 보관함에 자동 저장됩니다.
           </p>
         </div>
       </aside>
@@ -500,14 +507,14 @@ export const EditorView: React.FC<EditorViewProps> = ({
               type="file"
               ref={fileInputRef}
               onChange={handleFileUpload}
-              accept=".txt,.md,.json"
+              accept=".txt,.md,.docx,.hwp,.hwpx,.json"
               multiple
               className="hidden"
             />
             <button
               onClick={() => fileInputRef.current?.click()}
               className="flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 text-xs font-medium text-gray-300 bg-gray-800/80 hover:bg-gray-700 hover:text-white rounded-lg border border-gray-700 transition-colors whitespace-nowrap"
-              title="대본 파일(.txt, .md) 여러 개 일괄 추가 또는 백업(.json) 복원"
+              title="한글(.hwp, .hwpx), 워드(.docx), 텍스트(.txt, .md) 대본 파일 불러오기 또는 백업(.json) 복원"
             >
               <Upload className="w-3.5 h-3.5" />
               <span className="hidden xl:inline">파일 불러오기</span>
