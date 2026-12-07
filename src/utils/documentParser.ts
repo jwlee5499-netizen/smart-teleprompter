@@ -8,11 +8,7 @@ export const SUPPORTED_SCRIPT_EXTENSIONS = ['.txt', '.md', '.docx', '.hwp', '.hw
 
 export function isSupportedDocumentExtension(filename: string): boolean {
   const lower = filename.toLowerCase();
-  return (
-    lower.endsWith('.docx') ||
-    lower.endsWith('.hwp') ||
-    lower.endsWith('.hwpx')
-  );
+  return lower.endsWith('.docx') || lower.endsWith('.hwp') || lower.endsWith('.hwpx');
 }
 
 /**
@@ -44,6 +40,7 @@ function normalizeExtractedText(raw: string): string {
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .replace(/\u00a0/g, ' ')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .split('\n')
     .map((line) => line.replace(/[ \t]+$/g, ''))
@@ -52,9 +49,71 @@ function normalizeExtractedText(raw: string): string {
     .trim();
 }
 
+/**
+ * 바이너리 데이터가 깨진 문자열로 에디터에 그대로 들어가는 것을 막는 안전 검사
+ */
+function looksLikeBinaryGarbage(bytes: Uint8Array): boolean {
+  const sampleLen = Math.min(bytes.length, 2048);
+  if (sampleLen === 0) return false;
+  let nulCount = 0;
+  let ctrlCount = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) {
+      nulCount++;
+    } else if (b < 0x09 || (b >= 0x0e && b < 0x20)) {
+      ctrlCount++;
+    }
+  }
+  return nulCount > 2 || ctrlCount / sampleLen > 0.12;
+}
+
+function hasZipMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07) &&
+    (bytes[3] === 0x04 || bytes[3] === 0x06 || bytes[3] === 0x08)
+  );
+}
+
+function hasOle2Magic(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 8 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0 &&
+    bytes[4] === 0xa1 &&
+    bytes[5] === 0xb1 &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0xe1
+  );
+}
+
 // =========================================================================
 // 1. DOCX (Microsoft Word OpenXML) 파서
 // =========================================================================
+
+const DOCX_SKIP_NODES = new Set([
+  'del',
+  'delText',
+  'instrText',
+  'p',
+  'pPr',
+  'rPr',
+  'tblPr',
+  'tblGrid',
+  'tcPr',
+  'trPr',
+  'drawing',
+  'pict',
+  'Fallback',
+  'proofErr',
+  'bookmarkStart',
+  'bookmarkEnd',
+]);
 
 function extractParagraphsFromDocxXml(xmlText: string): string {
   if (typeof DOMParser !== 'undefined') {
@@ -72,8 +131,7 @@ function extractParagraphsFromDocxXml(xmlText: string): string {
           const el = child as Element;
           const local = el.localName;
 
-          // 변경 내용 추적 삭제본, 필드 명령, 중첩 문단(텍스트상자 등)은 중복 방지를 위해 건너뜀
-          if (local === 'del' || local === 'instrText' || local === 'p' || local === 'pPr' || local === 'rPr') {
+          if (DOCX_SKIP_NODES.has(local)) {
             continue;
           }
           if (local === 't') {
@@ -82,7 +140,7 @@ function extractParagraphsFromDocxXml(xmlText: string): string {
             parts.push(' ');
           } else if (local === 'br' || local === 'cr') {
             parts.push('\n');
-          } else if (local === 'r' || local === 'hyperlink' || local === 'ins' || local === 'smartTag' || local === 'sdtContent') {
+          } else {
             collectInlineFromContainer(el, parts);
           }
         }
@@ -104,7 +162,8 @@ function extractParagraphsFromDocxXml(xmlText: string): string {
   // Fallback XML parser (Node.js 단위 테스트 등 DOMParser 미지원 환경용)
   const cleaned = xmlText
     .replace(/<w:del\b[\s\S]*?<\/w:del>/gi, '')
-    .replace(/<w:instrText\b[\s\S]*?<\/w:instrText>/gi, '');
+    .replace(/<w:instrText\b[\s\S]*?<\/w:instrText>/gi, '')
+    .replace(/<mc:Fallback\b[\s\S]*?<\/mc:Fallback>/gi, '');
 
   const paragraphs: string[] = [];
   const pRegex = /<w:p\b[^>]*>([\s\S]*?)<\/w:p>/gi;
@@ -130,15 +189,28 @@ function extractParagraphsFromDocxXml(xmlText: string): string {
 }
 
 export function parseDocxBytes(bytes: Uint8Array): string {
+  // 암호화된 DOCX(OLE2 컨테이너로 감싸짐) 감지
+  if (hasOle2Magic(bytes)) {
+    throw new Error(
+      '암호(비밀번호)가 걸려 있거나 구버전 .doc 형식의 워드 파일입니다. 워드에서 암호를 해제한 일반 .docx로 저장한 뒤 불러와 주세요.'
+    );
+  }
+
   let files: Record<string, Uint8Array>;
   try {
     files = unzipSync(bytes);
   } catch {
-    throw new Error('DOCX 파일 압축을 해제할 수 없습니다. 손상되었거나 암호화된 워드 파일인지 확인해 주세요.');
+    throw new Error(
+      'DOCX 파일 압축을 해제할 수 없습니다. 손상되었거나 암호화된 워드 파일인지 확인해 주세요.'
+    );
   }
 
   const docKey = Object.keys(files).find((k) => k.toLowerCase() === 'word/document.xml');
   if (!docKey) {
+    // 혹시 HWPX가 .docx 이름으로 저장된 경우 자동 대응
+    if (Object.keys(files).some((k) => /^Contents\/section\d+\.xml$/i.test(k))) {
+      return parseHwpxBytes(bytes);
+    }
     throw new Error('올바른 DOCX 문서가 아닙니다 (word/document.xml을 찾을 수 없습니다).');
   }
 
@@ -153,6 +225,19 @@ export function parseDocxBytes(bytes: Uint8Array): string {
 // =========================================================================
 // 2. HWPX (최신 한글 XML ZIP) 파서
 // =========================================================================
+
+const HWPX_SKIP_NODES = new Set([
+  'tbl',
+  'p',
+  'secPr',
+  'ctrl',
+  'linesegarray',
+  'pPr',
+  'pic',
+  'rect',
+  'polygon',
+  'curve',
+]);
 
 function extractParagraphsFromHwpxSectionXml(xmlText: string): string {
   if (typeof DOMParser !== 'undefined') {
@@ -170,12 +255,10 @@ function extractParagraphsFromHwpxSectionXml(xmlText: string): string {
           const el = child as Element;
           const local = el.localName;
 
-          // 표(tbl)나 중첩 문단(p) 내부는 해당 내부 p 순회 시 별도로 추출하므로 중복 방지
-          if (local === 'tbl' || local === 'p' || local === 'secPr' || local === 'ctrl') {
+          if (HWPX_SKIP_NODES.has(local)) {
             continue;
           }
           if (local === 't') {
-            // <hp:t> 내부에 <hp:tab/>, <hp:lineBreak/> 등이 섞여 있을 수 있음
             for (let j = 0; j < el.childNodes.length; j++) {
               const tChild = el.childNodes[j];
               if (tChild.nodeType === 3) {
@@ -183,16 +266,17 @@ function extractParagraphsFromHwpxSectionXml(xmlText: string): string {
               } else if (tChild.nodeType === 1) {
                 const tLocal = (tChild as Element).localName;
                 if (tLocal === 'lineBreak') parts.push('\n');
-                else if (tLocal === 'tab' || tLocal === 'fwSpace' || tLocal === 'nbSpace') parts.push(' ');
+                else if (tLocal === 'tab' || tLocal === 'fwSpace' || tLocal === 'nbSpace')
+                  parts.push(' ');
                 else if (tLocal === 'hyphen') parts.push('-');
               }
             }
-          } else if (local === 'run') {
-            collectRunText(el, parts);
           } else if (local === 'lineBreak') {
             parts.push('\n');
           } else if (local === 'tab' || local === 'fwSpace' || local === 'nbSpace') {
             parts.push(' ');
+          } else {
+            collectRunText(el, parts);
           }
         }
       };
@@ -215,7 +299,6 @@ function extractParagraphsFromHwpxSectionXml(xmlText: string): string {
   const pRegex = /<(?:[a-zA-Z0-9_-]+:)?p\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?p>/gi;
   let pMatch: RegExpExecArray | null;
   while ((pMatch = pRegex.exec(xmlText)) !== null) {
-    // 표 안의 중첩 태그는 내부 p에서 별도 처리되므로 여기서는 단순 t 추출
     const inner = pMatch[1]
       .replace(/<(?:[a-zA-Z0-9_-]+:)?tbl\b[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?tbl>/gi, '')
       .replace(/<(?:[a-zA-Z0-9_-]+:)?lineBreak\b[^>]*\/>/gi, '\n')
@@ -238,7 +321,9 @@ export function parseHwpxBytes(bytes: Uint8Array): string {
   try {
     files = unzipSync(bytes);
   } catch {
-    throw new Error('HWPX 파일 압축을 해제할 수 없습니다. 암호화되거나 손상된 파일인지 확인해 주세요.');
+    throw new Error(
+      'HWPX 파일 압축을 해제할 수 없습니다. 암호화되거나 손상된 파일인지 확인해 주세요.'
+    );
   }
 
   const sectionKeys = Object.keys(files)
@@ -297,13 +382,12 @@ function decodeHwpParaTextRecord(data: Uint8Array, start: number, size: number):
     } else if (code === 10) {
       chars.push('\n'); // LINE_BREAK
     } else if (code === 13) {
-      // PARA_BREAK (문단 종료)
-      continue;
+      continue; // PARA_BREAK
     } else if (code === 24) {
       chars.push('-'); // HYPHEN
     } else if (code === 30 || code === 31) {
       chars.push(' '); // NBSP / FIXED_WIDTH_SPACE
-    } else if (code >= 32) {
+    } else if (code >= 32 && code !== 0xfeff && code !== 0xfffe && code !== 0xffff) {
       chars.push(String.fromCharCode(code));
     }
   }
@@ -320,8 +404,8 @@ function parseHwpSectionStream(sectionBytes: Uint8Array, isCompressed: boolean):
       try {
         raw = unzlibSync(sectionBytes);
       } catch {
-        // 압축 해제 실패 시 원본 스트림 파싱 시도
-        raw = sectionBytes;
+        // 압축 해제에 실패한 바이너리 스트림을 그대로 파싱하면 깨진 문자가 나오므로 건너뜀
+        return [];
       }
     }
   }
@@ -342,7 +426,7 @@ function parseHwpSectionStream(sectionBytes: Uint8Array, isCompressed: boolean):
       offset += 4;
     }
 
-    if (offset + size > raw.byteLength) {
+    if (size < 0 || offset + size > raw.byteLength) {
       break;
     }
 
@@ -392,7 +476,7 @@ function parseHwpmlXml(xmlText: string): string {
 
 export function parseHwpBytes(bytes: Uint8Array): string {
   // 1) ZIP 매직바이트(PK\x03\x04)인 경우: .hwpx 또는 .docx 파일이 .hwp 이름으로 저장된 케이스 자동 대응
-  if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+  if (hasZipMagic(bytes)) {
     const files = unzipSync(bytes);
     if (Object.keys(files).some((k) => /^Contents\/section\d+\.xml$/i.test(k))) {
       return parseHwpxBytes(bytes);
@@ -403,7 +487,9 @@ export function parseHwpBytes(bytes: Uint8Array): string {
   }
 
   // 2) HWPML(XML) 텍스트 형식인 경우
-  const headAscii = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 128)).trimStart();
+  const headAscii = new TextDecoder('utf-8', { fatal: false })
+    .decode(bytes.subarray(0, 128))
+    .trimStart();
   if (headAscii.startsWith('<?xml') || headAscii.startsWith('<HWPML')) {
     return parseHwpmlXml(new TextDecoder('utf-8').decode(bytes));
   }
@@ -418,7 +504,20 @@ export function parseHwpBytes(bytes: Uint8Array): string {
     );
   }
 
-  const fileHeaderEntry = CFB.find(container, '/FileHeader') || CFB.find(container, 'FileHeader');
+  const findEntry = (predicate: (fullPath: string) => boolean): CFB.CFB$Entry | null => {
+    for (let i = 0; i < container.FullPaths.length; i++) {
+      if (predicate(container.FullPaths[i])) {
+        const entry = container.FileIndex[i];
+        if (entry && entry.content) return entry;
+      }
+    }
+    return null;
+  };
+
+  const fileHeaderEntry =
+    findEntry((p) => /(?:^|\/)FileHeader$/i.test(p)) ||
+    CFB.find(container, '/FileHeader') ||
+    CFB.find(container, 'FileHeader');
   if (!fileHeaderEntry || !fileHeaderEntry.content) {
     throw new Error('올바른 한글(.hwp) 문서 형식이 아닙니다 (FileHeader를 찾을 수 없습니다).');
   }
@@ -441,18 +540,18 @@ export function parseHwpBytes(bytes: Uint8Array): string {
     );
   }
 
-  // BodyText/Section0, Section1, ... 추출
-  const sectionPaths = container.FullPaths
-    .filter((p) => /BodyText\/Section\d+$/i.test(p))
+  // BodyText/Section0, Section1, ... 추출 (FullPaths/FileIndex 직접 매칭으로 루트 이름 변형에도 안전)
+  const sectionEntries = container.FullPaths
+    .map((path, idx) => ({ path, entry: container.FileIndex[idx] }))
+    .filter(({ path, entry }) => /BodyText\/Section\d+$/i.test(path) && entry && entry.content)
     .sort((a, b) => {
-      const numA = parseInt(a.match(/Section(\d+)$/i)?.[1] || '0', 10);
-      const numB = parseInt(b.match(/Section(\d+)$/i)?.[1] || '0', 10);
+      const numA = parseInt(a.path.match(/Section(\d+)$/i)?.[1] || '0', 10);
+      const numB = parseInt(b.path.match(/Section(\d+)$/i)?.[1] || '0', 10);
       return numA - numB;
     });
 
   const allParagraphs: string[] = [];
-  for (const path of sectionPaths) {
-    const entry = CFB.find(container, path);
+  for (const { entry } of sectionEntries) {
     if (entry && entry.content) {
       const sectionBytes = new Uint8Array(entry.content);
       const paras = parseHwpSectionStream(sectionBytes, isCompressed);
@@ -465,8 +564,17 @@ export function parseHwpBytes(bytes: Uint8Array): string {
     return bodyText;
   }
 
+  if (isDistributed) {
+    throw new Error(
+      '배포용(읽기 전용) HWP 문서는 보안 암호화되어 있습니다. 한글에서 일반 .hwp 또는 .hwpx/.docx로 저장한 뒤 불러와 주세요.'
+    );
+  }
+
   // Fallback: PrvText 미리보기 스트림 확인
-  const prvEntry = CFB.find(container, '/PrvText') || CFB.find(container, 'PrvText');
+  const prvEntry =
+    findEntry((p) => /(?:^|\/)PrvText$/i.test(p)) ||
+    CFB.find(container, '/PrvText') ||
+    CFB.find(container, 'PrvText');
   if (prvEntry && prvEntry.content) {
     const prvText = normalizeExtractedText(decodeUtf16Le(new Uint8Array(prvEntry.content)));
     if (prvText) {
@@ -474,37 +582,88 @@ export function parseHwpBytes(bytes: Uint8Array): string {
     }
   }
 
-  if (isDistributed) {
-    throw new Error(
-      '배포용(읽기 전용) HWP 문서는 보안 암호화되어 있습니다. 한글에서 일반 .hwp 또는 .hwpx/.docx로 저장한 뒤 불러와 주세요.'
-    );
-  }
-
   throw new Error('HWP 문서에서 추출할 텍스트가 없습니다.');
 }
 
 // =========================================================================
-// 4. 통합 파일 텍스트 추출기 (.docx / .hwp / .hwpx / .txt / .md)
+// 4. 텍스트 인코딩 자동 판별 (UTF-8 / EUC-KR 한글 ANSI 지원)
+// =========================================================================
+
+function decodePlainTextBytes(bytes: Uint8Array): string {
+  // UTF-16 BOM 감지
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return normalizeExtractedText(decodeUtf16Le(bytes.subarray(2)));
+  }
+
+  if (looksLikeBinaryGarbage(bytes)) {
+    throw new Error(
+      '읽을 수 없는 바이너리 파일입니다. 한글(.hwp, .hwpx), 워드(.docx), 또는 텍스트(.txt, .md) 파일을 선택해 주세요.'
+    );
+  }
+
+  // 1차: 엄격한 UTF-8 디코딩 시도
+  try {
+    const utf8Text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return normalizeExtractedText(utf8Text);
+  } catch {
+    // 2차: 한국어 Windows ANSI(EUC-KR / CP949) 인코딩 자동 폴백
+    try {
+      const eucKrText = new TextDecoder('euc-kr').decode(bytes);
+      return normalizeExtractedText(eucKrText);
+    } catch {
+      return normalizeExtractedText(new TextDecoder('utf-8', { fatal: false }).decode(bytes));
+    }
+  }
+}
+
+// =========================================================================
+// 5. 통합 파일 텍스트 추출기 (매직 바이트 우선 판별 + 확장자 폴백)
 // =========================================================================
 
 export async function extractTextFromDocumentFile(file: File): Promise<string> {
-  const lower = file.name.toLowerCase();
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const lower = file.name.trim().toLowerCase();
 
-  if (lower.endsWith('.docx')) {
-    const buf = await file.arrayBuffer();
-    return parseDocxBytes(new Uint8Array(buf));
+  // 1) 매직 바이트 우선 검사: 파일 이름/확장자에 관계없이 ZIP(DOCX/HWPX)과 OLE2(HWP)를 정확히 판별
+  if (hasZipMagic(bytes)) {
+    let zipEntries: Record<string, Uint8Array>;
+    try {
+      zipEntries = unzipSync(bytes);
+    } catch {
+      throw new Error('압축된 문서 파일(.docx/.hwpx)을 해제할 수 없습니다. 암호화되었거나 손상된 파일인지 확인해 주세요.');
+    }
+    const keys = Object.keys(zipEntries);
+    if (keys.some((k) => k.toLowerCase() === 'word/document.xml')) {
+      return parseDocxBytes(bytes);
+    }
+    if (keys.some((k) => /^Contents\/section\d+\.xml$/i.test(k))) {
+      return parseHwpxBytes(bytes);
+    }
+    if (lower.endsWith('.docx')) return parseDocxBytes(bytes);
+    if (lower.endsWith('.hwpx') || lower.endsWith('.hwp')) return parseHwpxBytes(bytes);
+    throw new Error('지원하지 않는 ZIP 파일입니다. 워드(.docx) 또는 한글(.hwpx) 파일을 선택해 주세요.');
   }
 
-  if (lower.endsWith('.hwpx')) {
-    const buf = await file.arrayBuffer();
-    return parseHwpxBytes(new Uint8Array(buf));
+  if (hasOle2Magic(bytes)) {
+    // 표준 HWP 5.0 OLE2 또는 구버전 .doc / 암호화된 .docx 판별
+    if (lower.endsWith('.docx') || lower.endsWith('.doc')) {
+      return parseDocxBytes(bytes);
+    }
+    return parseHwpBytes(bytes);
   }
 
+  // 2) 확장자 기반 분기 (HWPML XML 등 비-OLE2 HWP 포함)
   if (lower.endsWith('.hwp')) {
-    const buf = await file.arrayBuffer();
-    return parseHwpBytes(new Uint8Array(buf));
+    return parseHwpBytes(bytes);
+  }
+  if (lower.endsWith('.hwpx')) {
+    return parseHwpxBytes(bytes);
+  }
+  if (lower.endsWith('.docx')) {
+    return parseDocxBytes(bytes);
   }
 
-  // 기본 텍스트(.txt, .md 등)
-  return await file.text();
+  // 3) 일반 텍스트 파일(.txt, .md 등) — UTF-8 및 한국어 ANSI(EUC-KR) 자동 지원 + 바이너리 깨짐 차단
+  return decodePlainTextBytes(bytes);
 }

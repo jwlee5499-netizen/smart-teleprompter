@@ -517,7 +517,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
               title="한글(.hwp, .hwpx), 워드(.docx), 텍스트(.txt, .md) 대본 파일 불러오기 또는 백업(.json) 복원"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">파일 불러오기</span>
+              <span className="hidden xl:inline">파일 불러오기 (HWP·DOCX)</span>
             </button>
 
             <button

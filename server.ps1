@@ -1,4 +1,4 @@
-# Smart Voice Prompter - Standalone Local Server for Windows
+﻿# Smart Voice Prompter - Standalone Local Server for Windows
 # Runs natively on any Windows PC without Node.js or any third-party software
 
 $port = 5180
@@ -76,6 +76,9 @@ while ($listener.IsListening) {
             }
 
             $response.ContentType = $contentType
+            $response.Headers.Add("Cache-Control", "no-cache, no-store, must-revalidate")
+            $response.Headers.Add("Pragma", "no-cache")
+            $response.Headers.Add("Expires", "0")
             $bytes = [System.IO.File]::ReadAllBytes($filePath)
             $response.ContentLength64 = $bytes.Length
             $response.OutputStream.Write($bytes, 0, $bytes.Length)
