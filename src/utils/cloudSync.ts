@@ -73,6 +73,9 @@ export function mergeScripts(localScripts: Script[], incomingScripts: Script[]):
       ...(incoming.speakerColors && typeof incoming.speakerColors === 'object'
         ? { speakerColors: incoming.speakerColors }
         : {}),
+      ...(typeof incoming.minSpeakerCount === 'number'
+        ? { minSpeakerCount: incoming.minSpeakerCount }
+        : {}),
     };
 
     const existing = byId.get(normalized.id);
@@ -171,6 +174,7 @@ function sanitizeScriptArray(items: unknown[]): Script[] {
       ...(Array.isArray(s.customSpeakers) ? { customSpeakers: s.customSpeakers.filter((x): x is string => typeof x === 'string') } : {}),
       ...(Array.isArray(s.excludedSpeakers) ? { excludedSpeakers: s.excludedSpeakers.filter((x): x is string => typeof x === 'string') } : {}),
       ...(s.speakerColors && typeof s.speakerColors === 'object' ? { speakerColors: s.speakerColors } : {}),
+      ...(typeof s.minSpeakerCount === 'number' ? { minSpeakerCount: s.minSpeakerCount } : {}),
     });
   });
   return result;

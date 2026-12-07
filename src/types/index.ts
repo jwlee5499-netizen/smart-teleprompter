@@ -9,6 +9,8 @@ export interface Script {
   excludedSpeakers?: string[];
   /** 발표자(key)별 사용자 지정 색상 태그 오버라이드 */
   speakerColors?: Record<string, string>;
+  /** 자동 발표자 인식 최소 등장 횟수 (기본값 10: 10회 미만은 발표자에서 제외) */
+  minSpeakerCount?: number;
 }
 
 export type ThemeType = 'dark-white' | 'dark-yellow' | 'dark-green' | 'light';

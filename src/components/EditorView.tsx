@@ -3,6 +3,7 @@ import { Script, PrompterSettings, CloudSyncConfig, PrompterBackupPayload } from
 import {
   FONT_COLOR_PRESETS,
   FONT_COLOR_MAP,
+  DEFAULT_MIN_SPEAKER_COUNT,
   tokenizeScript,
   unifySpeakerColorsInScript,
   renameSpeakerInScript,
@@ -99,13 +100,21 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setEditingSpeakerName('');
   }, [activeScript?.id]);
 
+  const activeMinSpeakerCount = activeScript?.minSpeakerCount ?? DEFAULT_MIN_SPEAKER_COUNT;
+
   const speakerOptions: SpeakerDetectionOptions = useMemo(
     () => ({
       customSpeakers: activeScript?.customSpeakers,
       excludedSpeakers: activeScript?.excludedSpeakers,
       speakerColors: activeScript?.speakerColors,
+      minSpeakerCount: activeMinSpeakerCount,
     }),
-    [activeScript?.customSpeakers, activeScript?.excludedSpeakers, activeScript?.speakerColors]
+    [
+      activeScript?.customSpeakers,
+      activeScript?.excludedSpeakers,
+      activeScript?.speakerColors,
+      activeMinSpeakerCount,
+    ]
   );
 
   const filteredScripts = useMemo(() => {
@@ -230,7 +239,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     if (!activeScript) return;
     if (parsedPreview.speakers.length === 0) {
       onNotifyError(
-        '대본에서 출연자(발표자)를 찾지 못했습니다. 아래 [+ 출연자 추가] 버튼으로 이름을 직접 등록하거나 "진행자: 대사" 형식을 사용해 주세요.'
+        `대본에서 ${activeMinSpeakerCount}회 이상 등장하는 출연자(발표자)를 찾지 못했습니다. 기준 횟수를 낮추거나 아래 [출연자 추가] 버튼으로 직접 등록해 주세요.`
       );
       return;
     }
@@ -302,6 +311,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       customSpeakers: nextCustom,
       excludedSpeakers: nextExcluded,
       speakerColors: nextColors,
+      minSpeakerCount: activeMinSpeakerCount,
     };
     const unified = unifySpeakerColorsInScript(activeScript.content, nextColors, nextOptions);
 
@@ -387,6 +397,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       customSpeakers: nextCustom,
       excludedSpeakers: nextExcluded,
       speakerColors: nextColors,
+      minSpeakerCount: activeMinSpeakerCount,
     };
     const unified = unifySpeakerColorsInScript(renamedContent, nextColors, nextOptions);
 
@@ -871,9 +882,29 @@ export const EditorView: React.FC<EditorViewProps> = ({
                   <span>
                     {parsedPreview.speakers.length > 0
                       ? `감지된 출연자 (${parsedPreview.speakers.length}명 · 클릭해 이름/색상 변경):`
-                      : '감지된 출연자 없음 (직접 추가 가능):'}
+                      : `감지된 출연자 없음 (${activeMinSpeakerCount}회 미만 제외):`}
                   </span>
                 </span>
+
+                <select
+                  aria-label="자동 발표자 인식 최소 등장 횟수"
+                  value={activeMinSpeakerCount}
+                  onChange={(e) => {
+                    if (!activeScript) return;
+                    const val = parseInt(e.target.value, 10);
+                    if (Number.isFinite(val) && val >= 1) {
+                      onUpdateScript(activeScript.id, { minSpeakerCount: val });
+                    }
+                  }}
+                  title="대본에서 이 횟수 미만으로 등장하는 머릿말·항목은 자동 발표자에서 제외합니다 (기본 10회)"
+                  className="px-2 py-0.5 rounded-full bg-gray-900 border border-gray-700 text-[11px] text-gray-300 focus:outline-none focus:border-blue-500 cursor-pointer"
+                >
+                  <option value={10}>10회 이상 (기본)</option>
+                  <option value={5}>5회 이상</option>
+                  <option value={3}>3회 이상</option>
+                  <option value={2}>2회 이상</option>
+                  <option value={1}>1회 이상</option>
+                </select>
 
                 {parsedPreview.speakers.map((sp) => {
                   const isSelected = editingSpeakerKey === sp.key;

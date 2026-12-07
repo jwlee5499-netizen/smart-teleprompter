@@ -150,12 +150,14 @@ export function App() {
       customSpeakers: activeScript?.customSpeakers,
       excludedSpeakers: activeScript?.excludedSpeakers,
       speakerColors: activeScript?.speakerColors,
+      minSpeakerCount: activeScript?.minSpeakerCount,
     });
   }, [
     activeScript?.content,
     activeScript?.customSpeakers,
     activeScript?.excludedSpeakers,
     activeScript?.speakerColors,
+    activeScript?.minSpeakerCount,
   ]);
 
   // Helper: read current active sentence index directly from tokenIndexRef (zero React re-render overhead)

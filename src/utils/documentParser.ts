@@ -115,9 +115,18 @@ const DOCX_SKIP_NODES = new Set([
   'bookmarkEnd',
 ]);
 
+const TABLE_SPEAKER_HEADER_WORDS = new Set([
+  '출연', '출연자', '출연진', '화자', '발표자', '진행', '진행자', '인물', '이름', '역할', 'speaker', 'cast',
+]);
+
+const TABLE_DIALOGUE_HEADER_WORDS = new Set([
+  '대사', '내용', '멘트', '대본', '스크립트', '발언', '발언내용', '질문/답변', 'script', 'dialogue', 'text',
+]);
+
 const TABLE_HEADER_WORDS = new Set([
-  '출연', '출연자', '출연진', '화자', '발표자', '진행', '구분', '역할', '인물', '이름',
-  '대사', '내용', '멘트', '대본', '스크립트', '비고', '시간', '순서', '번호', 'no', 'no.', 'scene', '화면', '자막',
+  ...TABLE_SPEAKER_HEADER_WORDS,
+  ...TABLE_DIALOGUE_HEADER_WORDS,
+  '구분', '비고', '시간', '순서', '번호', 'no', 'no.', 'scene', '화면', '자막', '자료', '연출', '타임코드',
 ]);
 
 function isShortTableSpeakerCell(cellText: string): boolean {
@@ -134,18 +143,55 @@ function isTableIndexOrTimeCell(cellText: string): boolean {
   return /^(?:#?\d{1,3}\.?|\d{1,2}:\d{2}(?::\d{2})?(?:\s*[~\-]\s*\d{1,2}:\d{2})?|s#\d+|cut\s*\d+|#\d+)$/i.test(t);
 }
 
-function formatTableRowCells(cellParagraphs: string[][]): string[] {
-  const nonEmptyCells = cellParagraphs
-    .map((ps) => ps.map((p) => p.trim()).filter(Boolean))
-    .filter((ps) => ps.length > 0);
+interface TableColumnMapping {
+  speakerCol: number;
+  dialogueCol: number;
+}
+
+function detectTableHeaderColumns(rawCells: string[][]): {
+  isHeaderRow: boolean;
+  mapping?: TableColumnMapping;
+} {
+  const cellTexts = rawCells.map((ps) => ps.map((p) => p.trim()).filter(Boolean).join(' ').trim());
+  const nonEmpty = cellTexts.filter(Boolean);
+  if (nonEmpty.length === 0) return { isHeaderRow: false };
+
+  const allHeaders = nonEmpty.every((t) => TABLE_HEADER_WORDS.has(t.toLowerCase()));
+  if (!allHeaders) return { isHeaderRow: false };
+
+  let speakerCol = -1;
+  let dialogueCol = -1;
+  cellTexts.forEach((t, idx) => {
+    const lower = t.toLowerCase();
+    if (speakerCol === -1 && TABLE_SPEAKER_HEADER_WORDS.has(lower)) speakerCol = idx;
+    if (dialogueCol === -1 && TABLE_DIALOGUE_HEADER_WORDS.has(lower)) dialogueCol = idx;
+  });
+
+  return {
+    isHeaderRow: true,
+    mapping: speakerCol !== -1 && dialogueCol !== -1 ? { speakerCol, dialogueCol } : undefined,
+  };
+}
+
+function formatTableRowCells(cellParagraphs: string[][], mapping?: TableColumnMapping): string[] {
+  const cleanCells = cellParagraphs.map((ps) => ps.map((p) => p.trim()).filter(Boolean));
+  const nonEmptyCells = cleanCells.filter((ps) => ps.length > 0);
   if (nonEmptyCells.length === 0) return [];
 
-  // 표 헤더 행(예: [출연자 | 대사] 또는 [번호 | 출연자 | 내용])은 불필요한 메타 헤더이므로 그대로 유지하되 화자 오인 방지
-  const allHeaders = nonEmptyCells.every(
-    (ps) => ps.length === 1 && TABLE_HEADER_WORDS.has(ps[0].toLowerCase())
-  );
-  if (allHeaders) {
+  if (detectTableHeaderColumns(cleanCells).isHeaderRow) {
     return [];
+  }
+
+  // 표 머리글에서 정확히 파악한 [출연자 열]과 [대사 열]이 있는 경우 (3열·4열 큐시트 표 완벽 지원)
+  if (
+    mapping &&
+    cleanCells[mapping.speakerCol]?.length === 1 &&
+    cleanCells[mapping.dialogueCol]?.length > 0 &&
+    isShortTableSpeakerCell(cleanCells[mapping.speakerCol][0])
+  ) {
+    const speaker = cleanCells[mapping.speakerCol][0].replace(/[:：]+$/, '').trim();
+    const dialogueParas = cleanCells[mapping.dialogueCol];
+    return [`${speaker}: ${dialogueParas[0]}`, ...dialogueParas.slice(1)];
   }
 
   // 패턴 1: [출연자 | 대사] (2열 이상, 첫 열이 짧은 화자명이고 두 번째 열이 대사)
@@ -229,7 +275,8 @@ function extractParagraphsFromDocxXml(xmlText: string): string {
           if (local === 'p') {
             paragraphs.push(extractParagraphText(el));
           } else if (local === 'tbl') {
-            // 표(Table) 행 단위로 출연자 열과 대사 열을 인식하여 추출
+            // 표(Table) 행 단위로 머리글(출연자 열 / 대사 열)을 감지하여 정확히 추출
+            let tableMapping: TableColumnMapping | undefined;
             for (let r = 0; r < el.childNodes.length; r++) {
               const rNode = el.childNodes[r];
               if (rNode.nodeType !== 1 || (rNode as Element).localName !== 'tr') continue;
@@ -248,7 +295,12 @@ function extractParagraphsFromDocxXml(xmlText: string): string {
                 }
                 rowCells.push(cellParas);
               }
-              paragraphs.push(...formatTableRowCells(rowCells));
+              const headerCheck = detectTableHeaderColumns(rowCells);
+              if (headerCheck.isHeaderRow) {
+                if (headerCheck.mapping) tableMapping = headerCheck.mapping;
+                continue;
+              }
+              paragraphs.push(...formatTableRowCells(rowCells, tableMapping));
             }
           } else if (!DOCX_SKIP_NODES.has(local)) {
             walkBlockContainer(el);
@@ -406,6 +458,7 @@ function extractParagraphsFromHwpxSectionXml(xmlText: string): string {
 
       const extractTableLines = (tblEl: Element): string[] => {
         const lines: string[] = [];
+        let tableMapping: TableColumnMapping | undefined;
         for (let r = 0; r < tblEl.childNodes.length; r++) {
           const rNode = tblEl.childNodes[r];
           if (rNode.nodeType !== 1 || (rNode as Element).localName !== 'tr') continue;
@@ -427,7 +480,12 @@ function extractParagraphsFromHwpxSectionXml(xmlText: string): string {
             }
             rowCells.push(cellParas);
           }
-          lines.push(...formatTableRowCells(rowCells));
+          const headerCheck = detectTableHeaderColumns(rowCells);
+          if (headerCheck.isHeaderRow) {
+            if (headerCheck.mapping) tableMapping = headerCheck.mapping;
+            continue;
+          }
+          lines.push(...formatTableRowCells(rowCells, tableMapping));
         }
         return lines;
       };
