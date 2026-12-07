@@ -57,6 +57,67 @@ const MicVolumeMeter: React.FC<{ active: boolean }> = React.memo(({ active }) =>
   );
 });
 
+/**
+ * 격리된 경량 실시간 음성인식 미니 HUD:
+ * App/PrompterScreen을 전혀 리렌더링하지 않고 마이크가 방금 인식한 텍스트와 동조 상태만 표시합니다.
+ */
+const LiveSpeechHud: React.FC<{ active: boolean }> = React.memo(({ active }) => {
+  const [snap, setSnap] = useState<{
+    text: string;
+    status: 'idle' | 'matched' | 'searching' | 'resyncing';
+  }>({ text: '', status: 'idle' });
+
+  useEffect(() => {
+    if (!active) {
+      setSnap({ text: '', status: 'idle' });
+      return;
+    }
+    const timer = setInterval(() => {
+      const nextText = globalAudioState.lastTranscript;
+      const nextStatus = globalAudioState.matchStatus;
+      setSnap((prev) =>
+        prev.text === nextText && prev.status === nextStatus
+          ? prev
+          : { text: nextText, status: nextStatus }
+      );
+    }, 160);
+    return () => clearInterval(timer);
+  }, [active]);
+
+  if (!active) return null;
+
+  const statusDotClass =
+    snap.status === 'matched'
+      ? 'bg-emerald-400'
+      : snap.status === 'resyncing'
+      ? 'bg-sky-400'
+      : snap.status === 'searching'
+      ? 'bg-amber-400'
+      : 'bg-gray-500';
+
+  const statusText =
+    snap.status === 'matched'
+      ? '동조됨'
+      : snap.status === 'resyncing'
+      ? '위치 재탐색'
+      : snap.status === 'searching'
+      ? '탐색 중'
+      : '대기';
+
+  return (
+    <div
+      className="hidden md:flex items-center gap-2 px-3 py-1 rounded-lg bg-[#0d0f17]/95 border border-gray-800 text-[11px] text-gray-300 max-w-[340px]"
+      title="마이크가 실시간으로 인식 중인 텍스트와 대본 매칭 상태입니다"
+    >
+      <span className={`w-2 h-2 rounded-full flex-shrink-0 ${statusDotClass}`} />
+      <span className="text-[10px] font-semibold text-gray-400 flex-shrink-0">{statusText}</span>
+      <span className="truncate font-mono text-gray-200">
+        {snap.text ? `"${snap.text}"` : '말씀하시면 인식 텍스트가 표시됩니다'}
+      </span>
+    </div>
+  );
+});
+
 interface ControlBarProps {
   isPlaying: boolean;
   isSettingsOpen?: boolean;
@@ -99,6 +160,7 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isVisible, setIsVisible] = useState(true);
   const [isHoveringControls, setIsHoveringControls] = useState(false);
+  const [showLiveSpeechHud, setShowLiveSpeechHud] = useState(true);
   const isVisibleRef = useRef(isVisible);
   isVisibleRef.current = isVisible;
 
@@ -207,15 +269,19 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
             </div>
 
             <div className="flex items-center gap-2.5">
-              {/* 음성 인식 상태 & 마이크 볼륨 레벨 게이지 */}
+              {/* 음성 인식 상태 & 실시간 인식 미니바 & 마이크 볼륨 레벨 게이지 */}
               {settings.voiceTracking ? (
                 <div className="flex items-center gap-2">
-                  <div
+                  {showLiveSpeechHud && <LiveSpeechHud active={isListening && settings.voiceTracking} />}
+                  <button
+                    type="button"
+                    onClick={() => setShowLiveSpeechHud((v) => !v)}
+                    title={showLiveSpeechHud ? '실시간 음성인식 미니바 숨기기' : '실시간 음성인식 미니바 표시'}
                     className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                       isListening
                         ? hasSpokenStarted
-                          ? 'bg-[#0a261c]/95 border-emerald-500/70 text-emerald-200'
-                          : 'bg-[#0c1a36]/95 border-blue-500/70 text-blue-200'
+                          ? 'bg-[#0a261c]/95 border-emerald-500/70 text-emerald-200 hover:bg-[#0e3426]'
+                          : 'bg-[#0c1a36]/95 border-blue-500/70 text-blue-200 hover:bg-[#11244a]'
                         : 'bg-[#282008]/95 border-yellow-600 text-yellow-300'
                     }`}
                   >
@@ -238,7 +304,7 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
 
                     {/* 실시간 마이크 볼륨 레벨 바 (격리된 경량 5개 LED) */}
                     <MicVolumeMeter active={isListening && settings.voiceTracking} />
-                  </div>
+                  </button>
                 </div>
               ) : (
                 <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181920]/95 border border-gray-700 text-gray-400">

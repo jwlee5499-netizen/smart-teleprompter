@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { PrompterSettings, WordToken, ScriptLine, ChapterMarker } from '../types';
 import { ChevronUp, ChevronDown, Bookmark, List, X, RotateCcw, FastForward, MousePointerClick } from 'lucide-react';
-import { globalAudioState } from '../utils/speechRecognition';
+import { globalAudioState, isSkippableToken } from '../utils/speechRecognition';
 
 interface PrompterScreenProps {
   lines: ScriptLine[];
@@ -129,12 +129,12 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
         end++;
       }
       let lastNonParen = end;
-      while (lastNonParen > i && tokens[lastNonParen]?.isParenthetical) {
+      while (lastNonParen > i && isSkippableToken(tokens[lastNonParen])) {
         lastNonParen--;
       }
       let nextSpoken = -1;
       for (let k = end + 1; k < len; k++) {
-        if (tokens[k].sentenceIndex > sIdx && !tokens[k].isParenthetical) {
+        if (tokens[k].sentenceIndex > sIdx && !isSkippableToken(tokens[k])) {
           nextSpoken = k;
           break;
         }
@@ -602,8 +602,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
               const gapToConfirmed = confirmedTargetYRef.current - scrollYRef.current;
               const headroomToCeiling = Math.max(0, maxSafeCeilingYRef.current - scrollYRef.current);
 
-              const maxDecel = lh * 1.10;
-              const maxSafeVelocity = lh * 0.95;
+              // 적응형 추격 속도: 평소에는 안정적인 낭독 속도를 유지하되, 삽입글 건너뛰기나 광역 재동기화로
+              // 화자보다 1.2줄 이상 뒤처졌을 때는 최대 4.5줄/초까지 자연스럽게 가속해 빠르게 제자리를 회복합니다.
+              const isCatchingUp = gapToConfirmed > lh * 1.2;
+              const maxDecel = isCatchingUp ? lh * 2.2 : lh * 1.15;
+              const maxSafeVelocity = isCatchingUp
+                ? Math.min(lh * 4.5, lh * 1.15 + gapToConfirmed * 1.6)
+                : lh * 1.15;
 
               let desiredVelocity = 0;
 
@@ -612,7 +617,8 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
                 if (gapToConfirmed > 0.5) {
                   // 확정된 위치보다 뒤처진 경우: 평균 발화 속도에 비례 추종력을 더해 끊김 없이 연속 추격
-                  const followSpeed = predictedSpeedRef.current * 0.85 + gapToConfirmed * 1.45;
+                  const gain = isCatchingUp ? 2.1 : 1.5;
+                  const followSpeed = predictedSpeedRef.current * 0.85 + gapToConfirmed * gain;
                   desiredVelocity = Math.min(maxSafeVelocity, followSpeed, brakingLimitVelocity);
                 } else if (isSpeakerActivelyReading) {
                   // 다음 음성 패킷이 오기 전 0.3~0.5초 구간에서도 멈칫거리지 않고 발화 속도로 부드럽게 순항

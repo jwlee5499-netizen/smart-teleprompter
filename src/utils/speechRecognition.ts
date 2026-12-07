@@ -3,6 +3,9 @@ import { WordToken, ScriptLine, ChapterMarker } from '../types';
 export const globalAudioState = {
   volume: 0,
   lastVoiceTime: 0,
+  lastTranscript: '',
+  lastTranscriptTime: 0,
+  matchStatus: 'idle' as 'idle' | 'matched' | 'searching' | 'resyncing',
 };
 
 interface IWindow extends Window {
@@ -157,10 +160,11 @@ export function cleanWord(str: string): string {
 }
 
 /**
- * 숫자 및 한글 수사 상호 매칭 사전
+ * 숫자 및 한글 수사 상호 매칭 사전 (0~9999 + 연도 + 단위 + 영문 약어 한글 발음 자동 생성)
  */
 const NUMBER_TO_KOREAN: Record<string, string[]> = {
-  '1': ['일', '첫', '하나', '첫번째', '일번'],
+  '0': ['영', '공'],
+  '1': ['일', '첫', '하나', '한', '첫번째', '일번'],
   '2': ['이', '둘', '두', '두번째', '이번'],
   '3': ['삼', '셋', '세', '세번째', '삼번'],
   '4': ['사', '넷', '네', '네번째', '사번'],
@@ -172,33 +176,243 @@ const NUMBER_TO_KOREAN: Record<string, string[]> = {
   '10': ['십', '열', '열번째', '십번'],
 };
 
+const SINO_DIGITS = ['', '일', '이', '삼', '사', '오', '육', '칠', '팔', '구'];
+const NATIVE_ONES = ['', '하나', '둘', '셋', '넷', '다섯', '여섯', '일곱', '여덟', '아홉'];
+const NATIVE_MODIFIERS = ['', '한', '두', '세', '네', '다섯', '여섯', '일곱', '여덟', '아홉'];
+const NATIVE_TENS = ['', '열', '스물', '서른', '마흔', '쉰', '예순', '일흔', '여든', '아흔'];
+
+function numberToSinoKorean(n: number): string {
+  if (!Number.isFinite(n) || n < 0 || n > 9999) return '';
+  if (n === 0) return '영';
+  const thou = Math.floor(n / 1000);
+  const hund = Math.floor((n % 1000) / 100);
+  const ten = Math.floor((n % 100) / 10);
+  const one = n % 10;
+  let out = '';
+  if (thou > 0) out += (thou === 1 ? '' : SINO_DIGITS[thou]) + '천';
+  if (hund > 0) out += (hund === 1 ? '' : SINO_DIGITS[hund]) + '백';
+  if (ten > 0) out += (ten === 1 ? '' : SINO_DIGITS[ten]) + '십';
+  if (one > 0) out += SINO_DIGITS[one];
+  return out;
+}
+
+function numberToNativeKoreanVariants(n: number): string[] {
+  if (!Number.isFinite(n) || n < 1 || n > 99) return [];
+  const ten = Math.floor(n / 10);
+  const one = n % 10;
+  const results = new Set<string>();
+  const full = NATIVE_TENS[ten] + NATIVE_ONES[one];
+  const mod = (ten === 2 && one === 0 ? '스무' : NATIVE_TENS[ten]) + NATIVE_MODIFIERS[one];
+  if (full) results.add(full);
+  if (mod) results.add(mod);
+  return Array.from(results);
+}
+
+const ENGLISH_LETTER_KOREAN: Record<string, string> = {
+  a: '에이', b: '비', c: '씨', d: '디', e: '이', f: '에프', g: '지',
+  h: '에이치', i: '아이', j: '제이', k: '케이', l: '엘', m: '엠', n: '엔',
+  o: '오', p: '피', q: '큐', r: '알', s: '에스', t: '티', u: '유',
+  v: '브이', w: '더블유', x: '엑스', y: '와이', z: '제트',
+};
+
+const ENGLISH_PHONETIC_MAP: Record<string, string[]> = {
+  ai: ['에이아이'],
+  it: ['아이티'],
+  sns: ['에스엔에스'],
+  ppt: ['피피티'],
+  pdf: ['피디에프'],
+  ceo: ['씨이오', '시이오'],
+  pd: ['피디'],
+  mc: ['엠씨', '엠시'],
+  gpt: ['지피티'],
+  chatgpt: ['챗지피티', '챗gpt'],
+  llm: ['엘엘엠'],
+  api: ['에이피아이'],
+  ui: ['유아이'],
+  ux: ['유엑스'],
+  tv: ['티비', '티브이'],
+  pc: ['피씨', '피시'],
+  vr: ['브이알'],
+  ar: ['에이알'],
+  xr: ['엑스알'],
+  qr: ['큐알'],
+  ip: ['아이피'],
+  url: ['유알엘'],
+  qa: ['큐에이'],
+  faq: ['에프에이큐'],
+  esg: ['이에스지'],
+  kpi: ['케이피아이'],
+  roi: ['알오아이'],
+  gdp: ['지디피'],
+  b2b: ['비투비'],
+  b2c: ['비투씨'],
+  youtube: ['유튜브'],
+  google: ['구글'],
+  data: ['데이터'],
+  smart: ['스마트'],
+  pro: ['프로'],
+  ok: ['오케이'],
+  vs: ['대', '브이에스'],
+};
+
+/**
+ * 한국어 발음 유사 정규화 (에/애, 얘/예, ㅚ/ㅙ/ㅞ -> 웨 등 STT가 자주 혼동하는 모음 통합)
+ */
+export function normalizeKoreanPhonetic(str: string): string {
+  if (!str) return '';
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xac00 && code <= 0xd7a3) {
+      const idx = code - 0xac00;
+      const cho = Math.floor(idx / 588);
+      let jung = Math.floor((idx % 588) / 28);
+      const jong = idx % 28;
+      // 애(1)->에(5), 얘(3)->예(7), ㅙ(10)/ㅚ(11)->ㅞ(15)
+      if (jung === 1) jung = 5;
+      else if (jung === 3) jung = 7;
+      else if (jung === 10 || jung === 11) jung = 15;
+      out += String.fromCharCode(0xac00 + (cho * 21 + jung) * 28 + jong);
+    } else {
+      out += str[i];
+    }
+  }
+  return out;
+}
+
+/**
+ * 대본 토큰에 포함된 숫자(2026년, 15초, 30%) 및 영문 약어(AI, GPT, KPI 등)를
+ * Chrome 음성인식이 반환하는 한글 발음 후보들로 사전 확장합니다.
+ */
+export function buildPhoneticVariants(rawWord: string, cleaned: string): string[] {
+  if (!cleaned) return [];
+  const variants = new Set<string>();
+
+  // 1) 퍼센트 기호 포함 (예: "30%" -> "삼십퍼센트", "삼십프로")
+  const pctMatch = rawWord.match(/(\d{1,4})\s*%/);
+  if (pctMatch) {
+    const n = parseInt(pctMatch[1], 10);
+    const sino = numberToSinoKorean(n);
+    if (sino) {
+      variants.add(sino + '퍼센트');
+      variants.add(sino + '프로');
+      variants.add(pctMatch[1] + '퍼센트');
+      variants.add(pctMatch[1] + '프로');
+    }
+  }
+
+  // 2) 숫자 + 선택적 한글 단위/접미사 (예: "2026년" -> "이천이십육년", "15초" -> "십오초", "3번째" -> "세번째")
+  const numLeadMatch = cleaned.match(/^(\d{1,4})(.*)$/);
+  if (numLeadMatch) {
+    const numStr = numLeadMatch[1];
+    const suffix = numLeadMatch[2] || '';
+    const n = parseInt(numStr, 10);
+    const sino = numberToSinoKorean(n);
+    if (sino) variants.add(sino + suffix);
+    if (n >= 1 && n <= 99) {
+      for (const nat of numberToNativeKoreanVariants(n)) {
+        variants.add(nat + suffix);
+      }
+    }
+    if (NUMBER_TO_KOREAN[numStr]) {
+      for (const base of NUMBER_TO_KOREAN[numStr]) {
+        variants.add(base + suffix);
+      }
+    }
+  }
+
+  // 3) 영문 약어/단어 + 선택적 한글 조사 (예: "AI가" -> "에이아이가", "KPI를" -> "케이피아이를")
+  const engLeadMatch = cleaned.match(/^([a-z]{2,8})([가-힣]*)$/);
+  if (engLeadMatch) {
+    const eng = engLeadMatch[1];
+    const koSuffix = engLeadMatch[2] || '';
+    const mapped = ENGLISH_PHONETIC_MAP[eng];
+    if (mapped) {
+      for (const m of mapped) variants.add(m + koSuffix);
+    } else if (eng.length >= 2 && eng.length <= 5 && /^[A-Z]{2,5}/.test(rawWord.replace(/^[^A-Za-z]+/, ''))) {
+      // 대문자 약어(ETF, NFT, MBTI, KTX 등)는 알파벳 한글 음가로 자동 확장
+      let spelled = '';
+      for (let i = 0; i < eng.length; i++) {
+        spelled += ENGLISH_LETTER_KOREAN[eng[i]] || '';
+      }
+      if (spelled) variants.add(spelled + koSuffix);
+    }
+  }
+
+  // 4) 혼합 영문숫자 약어 (예: "B2B", "B2C")
+  if (ENGLISH_PHONETIC_MAP[cleaned]) {
+    for (const m of ENGLISH_PHONETIC_MAP[cleaned]) variants.add(m);
+  }
+
+  variants.delete(cleaned);
+  return Array.from(variants);
+}
+
+/**
+ * 3글자 이상 한국어 단어의 음절 바이그램 유사도 (1음절 오인식 보정용)
+ */
+function syllableSimilarity(a: string, b: string): number {
+  if (a === b) return 1;
+  if (a.length < 3 || b.length < 3) return 0;
+  if (Math.abs(a.length - b.length) > 2) return 0;
+
+  // 길이가 같거나 1 차이이고 겹치는 음절 비율이 높으면(예: "프로그래밍" vs "프로그램인", "콘텐츠" vs "컨텐츠")
+  let positionalMatches = 0;
+  const minL = Math.min(a.length, b.length);
+  for (let i = 0; i < minL; i++) {
+    if (a[i] === b[i]) positionalMatches++;
+  }
+  if (minL >= 3 && positionalMatches >= Math.max(a.length, b.length) - 1) {
+    return positionalMatches / Math.max(a.length, b.length);
+  }
+
+  // 바이그램 Dice 계수
+  let overlap = 0;
+  const totalBigrams = a.length - 1 + (b.length - 1);
+  for (let i = 0; i < a.length - 1; i++) {
+    const bg = a.slice(i, i + 2);
+    if (b.includes(bg)) overlap++;
+  }
+  return (2 * overlap) / totalBigrams;
+}
+
 /**
  * 한국어 유사도 매칭:
  * - 조사/어미 차이 대응 (예: "발표를" vs "발표는", "돈을" vs "돈이", "집에" vs "집으로")
  * - 동사/형용사 활용형 대응 (예: "시작하겠습니다" vs "시작합니다", "알아보겠습니다" vs "알아봅니다")
- * - 숫자 및 한글 수사 대응 (예: "1" vs "일"/"첫", "2" vs "이"/"둘"/"두")
+ * - 숫자 및 한글 수사 대응 (예: "1" vs "일"/"첫", "2026" vs "이천이십육")
+ * - 발음 모음 혼동 및 1음절 STT 오인식 보정 (예: "콘텐츠" vs "컨텐츠", "프로그래밍" vs "프로그램인")
  */
 export function isKoreanWordSimilar(scriptWord: string, spokenWord: string): boolean {
   if (!scriptWord || !spokenWord) return false;
   if (scriptWord === spokenWord) return true;
 
-  const minLen = Math.min(scriptWord.length, spokenWord.length);
-  const maxLen = Math.max(scriptWord.length, spokenWord.length);
+  const normScript = normalizeKoreanPhonetic(scriptWord);
+  const normSpoken = normalizeKoreanPhonetic(spokenWord);
+  if (normScript === normSpoken) return true;
+
+  const minLen = Math.min(normScript.length, normSpoken.length);
+  const maxLen = Math.max(normScript.length, normSpoken.length);
 
   // 1. 숫자 <-> 한글 수사 상호 매칭 대응
   if (NUMBER_TO_KOREAN[scriptWord]?.includes(spokenWord) || NUMBER_TO_KOREAN[spokenWord]?.includes(scriptWord)) {
     return true;
   }
-  const digitMatch = scriptWord.match(/^(\d+)(.*)$/);
-  if (digitMatch && NUMBER_TO_KOREAN[digitMatch[1]]) {
+  const digitMatch = scriptWord.match(/^(\d{1,4})(.*)$/);
+  if (digitMatch) {
+    const numVal = parseInt(digitMatch[1], 10);
+    const sino = numberToSinoKorean(numVal);
+    if (sino && (spokenWord === sino || spokenWord.startsWith(sino))) {
+      return true;
+    }
     const numWords = NUMBER_TO_KOREAN[digitMatch[1]];
-    if (numWords.some((nw) => spokenWord.startsWith(nw))) {
+    if (numWords && numWords.some((nw) => spokenWord.startsWith(nw))) {
       return true;
     }
   }
 
   // 2. 접두사 일치 (어근이 같고 조사/어미만 1~2글자 차이 나는 경우)
-  if (scriptWord.startsWith(spokenWord) || spokenWord.startsWith(scriptWord)) {
+  if (normScript.startsWith(normSpoken) || normSpoken.startsWith(normScript)) {
     if (minLen >= 2 && maxLen - minLen <= 2) {
       return true;
     }
@@ -206,26 +420,27 @@ export function isKoreanWordSimilar(scriptWord: string, spokenWord: string): boo
 
   // 3. 2글자 이상 어근 일치 및 활용형 대응
   if (minLen >= 2) {
-    // 2글자 단어에서 첫 글자가 같고 두 번째 글자가 모두 한국어 조사인 경우만 허용
-    // (예: "돈을" vs "돈이", "집에" vs "집을"은 허용하되 "시인" vs "시작", "오늘" vs "오후" 오매칭 차단)
     const KOREAN_PARTICLES_1CHAR = '은는이가을를에도로와과의만';
     if (
       minLen === 2 &&
       maxLen === 2 &&
-      scriptWord[0] === spokenWord[0] &&
-      KOREAN_PARTICLES_1CHAR.includes(scriptWord[1]) &&
-      KOREAN_PARTICLES_1CHAR.includes(spokenWord[1])
+      normScript[0] === normSpoken[0] &&
+      KOREAN_PARTICLES_1CHAR.includes(normScript[1]) &&
+      KOREAN_PARTICLES_1CHAR.includes(normSpoken[1])
     ) {
       return true;
     }
 
-    // 2~3글자 이상 어근이 같고 길이 차이가 2 이하인 경우 ("발표를" vs "발표는", "시작하겠습니다" vs "시작합니다")
-    if (scriptWord.slice(0, 2) === spokenWord.slice(0, 2) && maxLen - minLen <= 2) {
+    if (normScript.slice(0, 2) === normSpoken.slice(0, 2) && maxLen - minLen <= 2) {
       return true;
     }
 
-    // 4글자 이상 긴 단어에서 앞 3글자 어근이 같은 경우 (어미 변형 허용)
-    if (minLen >= 4 && scriptWord.slice(0, 3) === spokenWord.slice(0, 3) && maxLen - minLen <= 3) {
+    if (minLen >= 4 && normScript.slice(0, 3) === normSpoken.slice(0, 3) && maxLen - minLen <= 3) {
+      return true;
+    }
+
+    // 4. 3글자 이상 단어에서 1음절 오인식/외래어 표기 차이 보정 ("콘텐츠" vs "컨텐츠", "프롬프터" vs "프롬프트")
+    if (minLen >= 3 && syllableSimilarity(normScript, normSpoken) >= 0.66) {
       return true;
     }
   }
@@ -1672,12 +1887,19 @@ export function tokenizeScript(
           }
         }
 
+        const phoneticVariants =
+          !isParenthetical && !isNonSpokenInsertLine
+            ? buildPhoneticVariants(trimmedWord, cleaned)
+            : [];
+
         const token: WordToken = {
           index: tokenCounter,
           word: trimmedWord,
           cleanWord: cleaned,
           altCleanWord: altCleaned,
           isParenthetical,
+          isNonSpoken: isNonSpokenInsertLine || undefined,
+          phoneticWords: phoneticVariants.length > 0 ? phoneticVariants : undefined,
           lineIndex: thisLineIdx,
           sentenceIndex: thisSentenceIdx,
           color: wordColor,
@@ -1721,10 +1943,22 @@ const KOREAN_STOPWORDS = new Set([
   '를', '을', '에', '와', '과', '도', '로', '으로', '하고', '에서', '에게', '한테'
 ]);
 
+export function isSkippableToken(token: WordToken | undefined): boolean {
+  return Boolean(token && (token.isParenthetical || token.isNonSpoken));
+}
+
 function isTokenMatch(token: WordToken | undefined, spokenWord: string): boolean {
   if (!token || !spokenWord) return false;
   if (token.cleanWord && (token.cleanWord === spokenWord || isKoreanWordSimilar(token.cleanWord, spokenWord))) {
     return true;
+  }
+  if (token.phoneticWords) {
+    for (let i = 0; i < token.phoneticWords.length; i++) {
+      const pv = token.phoneticWords[i];
+      if (pv === spokenWord || isKoreanWordSimilar(pv, spokenWord)) {
+        return true;
+      }
+    }
   }
   if (token.altCleanWord) {
     if (token.altCleanWord === spokenWord || isKoreanWordSimilar(token.altCleanWord, spokenWord)) {
@@ -1738,34 +1972,123 @@ function isTokenMatch(token: WordToken | undefined, spokenWord: string): boolean
   return false;
 }
 
-function getNextNonParentheticalIndex(tokens: WordToken[], fromIndex: number): number {
+function getNextSpokenIndex(tokens: WordToken[], fromIndex: number): number {
   let idx = fromIndex;
-  while (idx < tokens.length && tokens[idx].isParenthetical) {
+  while (idx < tokens.length && isSkippableToken(tokens[idx])) {
     idx++;
   }
   return idx;
 }
 
 /**
+ * 공백을 무시한 연속 한국어 음절 스트림 매칭:
+ * - "할 수 있습니다" <-> "할수있습니다", "AI 시대" <-> "에이아이시대", "2026년 변화" <-> "이천이십육년변화"
+ *   처럼 띄어쓰기/숫자/영문약어 표기가 달라도 정확한 토큰 위치를 찾아냅니다.
+ * - allowOneTypo=true일 때 8음절 이상 긴 구절에서 중간 1글자 오인식까지 보정해 장문 재동기화를 안정적으로 수행합니다.
+ */
+function findSpacelessSyllableMatch(
+  spokenWords: string[],
+  tokens: WordToken[],
+  rangeStart: number,
+  rangeEnd: number,
+  minChars: number,
+  allowOneTypo: boolean = false
+): number | null {
+  if (rangeStart > rangeEnd || spokenWords.length === 0) return null;
+
+  const spokenJoined = normalizeKoreanPhonetic(spokenWords.join(''));
+  if (spokenJoined.length < minChars) return null;
+
+  // 대본 구간 [rangeStart..rangeEnd]의 비스킵 토큰을 공백 없는 정규화 음절 스트림으로 직렬화
+  let scriptStream = '';
+  const charToTokenIdx: number[] = [];
+
+  for (let i = rangeStart; i <= rangeEnd; i++) {
+    const tok = tokens[i];
+    if (!tok || isSkippableToken(tok)) continue;
+    // 숫자/영문 약어 토큰은 한글 발음 우선 사용 (예: "AI" -> "에이아이", "2026년" -> "이천이십육년")
+    const primary =
+      tok.phoneticWords && tok.phoneticWords.length > 0 && /^[\da-z]/.test(tok.cleanWord)
+        ? tok.phoneticWords[0]
+        : tok.cleanWord;
+    if (!primary) continue;
+    const norm = normalizeKoreanPhonetic(primary);
+    for (let c = 0; c < norm.length; c++) {
+      scriptStream += norm[c];
+      charToTokenIdx.push(i);
+    }
+  }
+
+  if (scriptStream.length < minChars) return null;
+
+  // 1) 최신 발화 끝부분 기준 가장 긴 정확 음절 일치 우선 탐색
+  const maxProbeLen = Math.min(spokenJoined.length, 18);
+  for (let len = maxProbeLen; len >= minChars; len--) {
+    const probe = spokenJoined.slice(spokenJoined.length - len);
+    const pos = scriptStream.indexOf(probe);
+    if (pos !== -1) {
+      const endCharPos = pos + len - 1;
+      return charToTokenIdx[endCharPos];
+    }
+  }
+
+  // 2) 끝부분 1~2음절에 조사/어미 차이가 있을 수 있으므로 1~2음절 앞 슬라이딩 프로브도 확인
+  if (spokenJoined.length >= minChars + 2) {
+    for (let shift = 1; shift <= 2; shift++) {
+      const probeLen = Math.min(spokenJoined.length - shift, 14);
+      if (probeLen < minChars) break;
+      const probe = spokenJoined.slice(spokenJoined.length - shift - probeLen, spokenJoined.length - shift);
+      const pos = scriptStream.indexOf(probe);
+      if (pos !== -1) {
+        const endCharPos = pos + probeLen - 1;
+        return charToTokenIdx[endCharPos];
+      }
+    }
+  }
+
+  // 3) 장문 재동기화 시 8음절 이상 구절에서 중간 1~2글자 오인식 보정 (앞 4음절 + 뒤 4음절 순서 앵커)
+  if (allowOneTypo && spokenJoined.length >= 9) {
+    const tail = spokenJoined.slice(-14);
+    const headAnchor = tail.slice(0, 4);
+    const tailAnchor = tail.slice(-4);
+    let searchFrom = 0;
+    while (searchFrom < scriptStream.length) {
+      const hPos = scriptStream.indexOf(headAnchor, searchFrom);
+      if (hPos === -1) break;
+      const expectedSpan = tail.length - 4;
+      const windowStart = hPos + Math.max(4, expectedSpan - 2);
+      const windowEnd = Math.min(scriptStream.length, hPos + expectedSpan + 6);
+      const sub = scriptStream.slice(windowStart, windowEnd);
+      const tRel = sub.indexOf(tailAnchor);
+      if (tRel !== -1) {
+        const endCharPos = windowStart + tRel + 3;
+        return charToTokenIdx[Math.min(endCharPos, charToTokenIdx.length - 1)];
+      }
+      searchFrom = hPos + 1;
+    }
+  }
+
+  return null;
+}
+
+/**
  * 음성 인식된 텍스트와 대본 토큰을 스마트하게 매칭합니다.
  *
- * [핵심 원칙: 지역성 최우선 (Proximity Priority) 및 계층형 가드레일]
- * 1. 현재 읽고 있는 문장(Zone 1) 우선 매칭:
- *    - 현재 문장 내에 발화된 단어가 존재하면 절대 다음 문장이나 다른 단락으로 건너뛰지 않습니다.
- *    - 같은 단어(예: "우리가", "오늘", "카슨")가 다음 단락이나 다음 문장에 있더라도
- *      현재 문장 내부에서 먼저 완전히 소비되므로 문장/단락 점프 오작동이 원천 차단됩니다.
- * 2. 가이드라인 바로 아래 문장(Zone 2) 선행 읽기 대응:
- *    - 현재 문장을 다 읽었거나(startIdx >= currentSentenceEnd), 화자가 바로 아래 문장을 2어절 이상 연속으로 읽을 때만
- *      다음 문장으로 자연스럽게 전진합니다. 아직 현재 문장을 읽는 중에는 단일 단어로 다음 문장으로 점프할 수 없습니다.
- * 3. 2문장 이상 원거리/다음 단락(Zone 3) 점프 제한:
- *    - 2문장 이상 먼 곳이나 다음 단락으로 넘어가려면 반드시 최신 발화 기준 3어절 이상 연속 일치해야만 허용됩니다.
- * 4. 괄호 지문 스킵:
- *    - (자료화면 제시), (웃음) 등은 거리 0의 스킵 가능한 지문으로 처리되어 강사가 읽지 않아도 다음 본문이 즉시 매칭됩니다.
+ * [핵심 원칙: 지역성 최우선 (Proximity Priority) + 비발화 삽입글 스킵 + 장문 자동 재동기화]
+ * 1. 비발화 삽입글(인트로/바디/인써트/자막) 및 괄호 지문 완전 스킵:
+ *    - 발표자가 읽지 않는 삽입 구간을 건너뛰고 실제 다음 발화 문장을 Zone 2로 직결합니다.
+ * 2. Zone 1 (현재 문장) & Zone 2 (바로 다음 발화 문장):
+ *    - 단어 매칭 + 공백 무시 음절 매칭(띄어쓰기/숫자/영문약어 대응)으로 빠르고 정확하게 추적합니다.
+ * 3. Zone 3 (확장 전방 탐색 +120어절):
+ *    - 3어절 연속 일치 또는 6음절 이상 공백 무시 연속 일치로 생략·삽입 구간을 매끄럽게 통과합니다.
+ * 4. Zone 4 (긴 대본 자동 재동기화 — missedStreak >= 3일 때 +350~+900어절 광역 스캔):
+ *    - 애드리브나 여러 문단 건너뛰기로 크게 벌어져도 8음절 이상 고유 구절 또는 3개 핵심 내용어로 즉시 현재 위치를 되찾습니다.
  */
 export function findMatchingTokenIndex(
   spokenPhrase: string,
   tokens: WordToken[],
-  currentIndex: number
+  currentIndex: number,
+  missedStreak: number = 0
 ): number | null {
   if (!spokenPhrase || tokens.length === 0) return null;
 
@@ -1776,15 +2099,15 @@ export function findMatchingTokenIndex(
 
   if (spokenWords.length === 0) return null;
 
-  // 1. 현재 유효 시작 위치 계산 (괄호 안 지문 토큰이면 다음 발화 토큰으로 이동)
+  // 1. 현재 유효 시작 위치 계산 (괄호 지문 및 인트로/바디/인써트 비발화 토큰 자동 스킵!)
   const clampedCurrent = Math.max(0, Math.min(tokens.length - 1, currentIndex));
-  const startIdx = tokens[clampedCurrent]?.isParenthetical
-    ? getNextNonParentheticalIndex(tokens, clampedCurrent)
+  const startIdx = isSkippableToken(tokens[clampedCurrent])
+    ? getNextSpokenIndex(tokens, clampedCurrent)
     : clampedCurrent;
 
   if (startIdx >= tokens.length) return null;
 
-  // 2. 현재 문장 및 다음 문장의 인덱스 경계 계산
+  // 2. 현재 문장 및 다음 실제 발화 문장의 인덱스 경계 계산
   const currentSentenceIdx = tokens[startIdx].sentenceIndex;
   let currentSentenceEnd = startIdx;
   while (
@@ -1794,19 +2117,16 @@ export function findMatchingTokenIndex(
     currentSentenceEnd++;
   }
 
-  // ★ 핵심: Zone 1은 엄격히 '현재 문장 끝(currentSentenceEnd)'까지만 탐색합니다.
-  // 다음 문장의 첫 어절로 Zone 1이 누수되면, 동일 단어나 유사어가 반복될 때
-  // 단일 단어로도 다음 문장으로 튕겨 올라가는 치명적 오류가 발생하므로 누수되지 않도록 엄격히 차단합니다.
   const zone1End = currentSentenceEnd;
 
-  // 다음 문장(Zone 2)의 경계 계산 (괄호 지문만으로 이루어진 줄/문장은 건너뛰고 실제 발화할 다음 문장을 찾음)
+  // 다음 실제 발화 문장(Zone 2)의 경계 계산 (괄호 지문 및 인트로/바디/인써트/자막 줄은 모두 건너뜀!)
   let nextSentenceStart = -1;
   let nextSentenceEnd = -1;
   let nextSentenceIdx = -1;
   for (let i = currentSentenceEnd + 1; i < tokens.length; i++) {
     if (tokens[i].sentenceIndex > currentSentenceIdx) {
       if (nextSentenceIdx === -1) {
-        if (tokens[i].isParenthetical) continue;
+        if (isSkippableToken(tokens[i])) continue;
         nextSentenceIdx = tokens[i].sentenceIndex;
         nextSentenceStart = i;
         nextSentenceEnd = i;
@@ -1831,13 +2151,14 @@ export function findMatchingTokenIndex(
       if (w1.length < 2 && w2.length < 2) continue;
 
       for (let i = startIdx; i <= zone1End - 2; i++) {
+        if (isSkippableToken(tokens[i])) continue;
         if (isTokenMatch(tokens[i], w1)) {
-          let j = getNextNonParentheticalIndex(tokens, i + 1);
+          let j = getNextSpokenIndex(tokens, i + 1);
           if (i + 1 < tokens.length && tokens[i + 1].isParenthetical && isTokenMatch(tokens[i + 1], w2)) {
             j = i + 1;
           }
           if (j <= zone1End && isTokenMatch(tokens[j], w2)) {
-            let k = getNextNonParentheticalIndex(tokens, j + 1);
+            let k = getNextSpokenIndex(tokens, j + 1);
             if (j + 1 < tokens.length && tokens[j + 1].isParenthetical && isTokenMatch(tokens[j + 1], w3)) {
               k = j + 1;
             }
@@ -1858,21 +2179,20 @@ export function findMatchingTokenIndex(
       if (w1.length < 2 && w2.length < 2) continue;
 
       for (let i = startIdx; i <= zone1End - 1; i++) {
-        let j = getNextNonParentheticalIndex(tokens, i + 1);
+        if (isSkippableToken(tokens[i])) continue;
+        let j = getNextSpokenIndex(tokens, i + 1);
         if (i + 1 < tokens.length && tokens[i + 1].isParenthetical && isTokenMatch(tokens[i + 1], w2)) {
           j = i + 1;
         }
 
-        // 2어절 연속 일치
         if (isTokenMatch(tokens[i], w1) && j <= zone1End && isTokenMatch(tokens[j], w2)) {
           return j;
         }
 
-        // 한국어 띄어쓰기 결합 (대본 '첫' '번째', 음성 '첫번째' + '항목을')
         if (j <= zone1End) {
           const combinedW1 = tokens[i].cleanWord + tokens[j].cleanWord;
           if (combinedW1 === w1 || isKoreanWordSimilar(combinedW1, w1)) {
-            let k = getNextNonParentheticalIndex(tokens, j + 1);
+            let k = getNextSpokenIndex(tokens, j + 1);
             if (k <= zone1End && isTokenMatch(tokens[k], w2)) {
               return k;
             }
@@ -1882,7 +2202,13 @@ export function findMatchingTokenIndex(
     }
   }
 
-  // 1-C) Zone 1 내 단일 단어 일치 (현재 문장 범위 내 어디서든 신속 매칭)
+  // 1-C) Zone 1 내 공백 무시 음절 일치 (4음절 이상 — 띄어쓰기 차이 즉시 보정)
+  const zone1SyllableHit = findSpacelessSyllableMatch(spokenWords.slice(-5), tokens, startIdx, zone1End, 4, false);
+  if (zone1SyllableHit !== null) {
+    return zone1SyllableHit;
+  }
+
+  // 1-D) Zone 1 내 단일 단어 일치
   const latestSpoken = spokenWords.slice(-4);
   for (let s = latestSpoken.length - 1; s >= 0; s--) {
     const spWord = latestSpoken[s];
@@ -1890,7 +2216,7 @@ export function findMatchingTokenIndex(
     const isStopword = KOREAN_STOPWORDS.has(spWord);
 
     for (let i = startIdx; i <= zone1End; i++) {
-      // 불용어 단일 단어로는 현재 위치 기준 4어절 이상 건너뛰는 오매칭 방지
+      if (isSkippableToken(tokens[i])) continue;
       if (isStopword && i - startIdx > 4) break;
       if (isTokenMatch(tokens[i], spWord)) {
         return i;
@@ -1898,13 +2224,14 @@ export function findMatchingTokenIndex(
     }
   }
 
-  // 1-D) Zone 1 내 띄어쓰기 단일 단어 결합 (예: 대본 '인공지능' -> 음성 '인공' '지능')
+  // 1-E) Zone 1 내 띄어쓰기 단일 단어 결합
   for (let s = spokenWords.length - 1; s >= Math.max(0, spokenWords.length - 3); s--) {
     const spWord = spokenWords[s];
     if (spWord.length < 3) continue;
 
     for (let i = startIdx; i <= zone1End - 1; i++) {
-      let j = getNextNonParentheticalIndex(tokens, i + 1);
+      if (isSkippableToken(tokens[i])) continue;
+      let j = getNextSpokenIndex(tokens, i + 1);
       if (j <= zone1End) {
         const combined = tokens[i].cleanWord + tokens[j].cleanWord;
         if (combined === spWord || isKoreanWordSimilar(combined, spWord)) {
@@ -1915,20 +2242,13 @@ export function findMatchingTokenIndex(
   }
 
   // =========================================================================
-  // ★ 중요: Zone 1(현재 문장)에서 일치하는 단어가 발견되었다면 여기서 이미 반환됨!
-  // 아래 단계는 화자가 현재 문장을 읽지 않고 "가이드라인 아래 문장"이나 "다음 단락"을
-  // 선행 발화했을 때만 실행됩니다.
+  // [2단계: Zone 2 - 바로 다음 실제 발화 문장(Next Spoken Sentence) 매칭]
+  // (중간의 인트로/바디/인써트/자막 줄은 이미 건너뛰고 실제 다음 대사를 직접 겨냥!)
   // =========================================================================
+  const activeRecentSpoken = spokenWords.slice(-5);
 
-  // 이전 문장의 오래된 발화 단어로 미래 단락이 매칭되는 것을 차단하기 위해,
-  // 원거리 선행 탐색은 오직 '가장 최근에 발화된 4개 단어'만을 후보로 사용합니다.
-  const activeRecentSpoken = spokenWords.slice(-4);
-
-  // =========================================================================
-  // [2단계: Zone 2 - 가이드라인 바로 아래 문장(Next Sentence) 선행 읽기 대응]
-  // =========================================================================
   if (nextSentenceStart !== -1 && nextSentenceEnd >= nextSentenceStart) {
-    // 2-A) 바로 아래 문장에서 3어절 연속 일치
+    // 2-A) 바로 아래 발화 문장에서 3어절 연속 일치
     if (activeRecentSpoken.length >= 3) {
       for (let s = activeRecentSpoken.length - 3; s >= 0; s--) {
         const w1 = activeRecentSpoken[s];
@@ -1937,16 +2257,11 @@ export function findMatchingTokenIndex(
         if (w1.length < 2 && w2.length < 2) continue;
 
         for (let i = nextSentenceStart; i <= nextSentenceEnd - 2; i++) {
+          if (isSkippableToken(tokens[i])) continue;
           if (isTokenMatch(tokens[i], w1)) {
-            let j = getNextNonParentheticalIndex(tokens, i + 1);
-            if (i + 1 < tokens.length && tokens[i + 1].isParenthetical && isTokenMatch(tokens[i + 1], w2)) {
-              j = i + 1;
-            }
+            let j = getNextSpokenIndex(tokens, i + 1);
             if (j <= nextSentenceEnd && isTokenMatch(tokens[j], w2)) {
-              let k = getNextNonParentheticalIndex(tokens, j + 1);
-              if (j + 1 < tokens.length && tokens[j + 1].isParenthetical && isTokenMatch(tokens[j + 1], w3)) {
-                k = j + 1;
-              }
+              let k = getNextSpokenIndex(tokens, j + 1);
               if (k <= nextSentenceEnd && isTokenMatch(tokens[k], w3)) {
                 return k;
               }
@@ -1956,29 +2271,24 @@ export function findMatchingTokenIndex(
       }
     }
 
-    // 2-B) 바로 아래 문장에서 2어절 연속 일치 (양쪽 단어 모두 길이 2 이상 필수)
+    // 2-B) 바로 아래 발화 문장에서 2어절 연속 일치
     if (activeRecentSpoken.length >= 2) {
       for (let s = activeRecentSpoken.length - 2; s >= 0; s--) {
         const w1 = activeRecentSpoken[s];
         const w2 = activeRecentSpoken[s + 1];
-        // 단어 길이가 1글자이거나 단순 불용어만으로 구성된 2어절 점프 차단
         if (w1.length < 2 || w2.length < 2) continue;
         if (KOREAN_STOPWORDS.has(w1) && KOREAN_STOPWORDS.has(w2)) continue;
 
         for (let i = nextSentenceStart; i <= nextSentenceEnd - 1; i++) {
-          let j = getNextNonParentheticalIndex(tokens, i + 1);
-          if (i + 1 < tokens.length && tokens[i + 1].isParenthetical && isTokenMatch(tokens[i + 1], w2)) {
-            j = i + 1;
-          }
-
+          if (isSkippableToken(tokens[i])) continue;
+          let j = getNextSpokenIndex(tokens, i + 1);
           if (isTokenMatch(tokens[i], w1) && j <= nextSentenceEnd && isTokenMatch(tokens[j], w2)) {
             return j;
           }
-
           if (j <= nextSentenceEnd) {
             const combinedW1 = tokens[i].cleanWord + tokens[j].cleanWord;
             if (combinedW1 === w1 || isKoreanWordSimilar(combinedW1, w1)) {
-              let k = getNextNonParentheticalIndex(tokens, j + 1);
+              let k = getNextSpokenIndex(tokens, j + 1);
               if (k <= nextSentenceEnd && isTokenMatch(tokens[k], w2)) {
                 return k;
               }
@@ -1988,64 +2298,176 @@ export function findMatchingTokenIndex(
       }
     }
 
-    // 2-C) 현재 문장의 마지막 발화 어절까지 완독된 상태(문장 끝 괄호 지문 제외)에서만
-    //      다음 문장의 첫 번째 발화 단어 단일 매칭을 허용합니다.
-    //      (아직 현재 문장을 읽는 중에는 단일 단어로 다음 문장으로 절대 넘어가지 못합니다.)
+    // 2-C) 바로 아래 발화 문장에서 공백 무시 5음절 이상 일치 (띄어쓰기/숫자/영문 약어 오차 완벽 대응)
+    const zone2SyllableHit = findSpacelessSyllableMatch(
+      activeRecentSpoken,
+      tokens,
+      nextSentenceStart,
+      nextSentenceEnd,
+      5,
+      false
+    );
+    if (zone2SyllableHit !== null) {
+      return zone2SyllableHit;
+    }
+
+    // 2-D) 현재 문장 마지막 발화 어절까지 완독된 경우 다음 발화 문장의 첫 1~2단어 단일 매칭 허용
     let lastSpokenInCurrentSentence = currentSentenceEnd;
     while (
       lastSpokenInCurrentSentence > startIdx &&
-      tokens[lastSpokenInCurrentSentence]?.isParenthetical
+      isSkippableToken(tokens[lastSpokenInCurrentSentence])
     ) {
       lastSpokenInCurrentSentence--;
     }
 
-    const nextSentenceFirstSpoken = getNextNonParentheticalIndex(tokens, nextSentenceStart);
-    if (
-      startIdx >= lastSpokenInCurrentSentence &&
-      nextSentenceFirstSpoken <= nextSentenceEnd
-    ) {
+    const nextSentenceFirstSpoken = getNextSpokenIndex(tokens, nextSentenceStart);
+    const nextSentenceSecondSpoken = getNextSpokenIndex(tokens, nextSentenceFirstSpoken + 1);
+    if (startIdx >= lastSpokenInCurrentSentence && nextSentenceFirstSpoken <= nextSentenceEnd) {
       for (let s = activeRecentSpoken.length - 1; s >= 0; s--) {
         const spWord = activeRecentSpoken[s];
         if (spWord.length < 2 || KOREAN_STOPWORDS.has(spWord)) continue;
         if (isTokenMatch(tokens[nextSentenceFirstSpoken], spWord)) {
           return nextSentenceFirstSpoken;
         }
+        if (
+          nextSentenceSecondSpoken <= nextSentenceEnd &&
+          spWord.length >= 3 &&
+          isTokenMatch(tokens[nextSentenceSecondSpoken], spWord)
+        ) {
+          return nextSentenceSecondSpoken;
+        }
       }
     }
   }
 
   // =========================================================================
-  // [3단계: Zone 3 - 2문장 이상 원거리 / 다음 단락 선행 점프 (엄격한 가드레일)]
-  // ★ 규칙: 2문장 이상 먼 곳이나 다음 단락으로 넘어가려면 반드시
-  //           '최신 발화 기준 3어절 이상 연속 일치'해야만 점프를 허용합니다!
-  //   단일 단어나 2어절로는 절대 다음 단락으로 건너뛰지 않습니다.
+  // [3단계: Zone 3 - 확장 전방 탐색 (+120 발화 토큰, 비발화 삽입글 스킵)]
   // =========================================================================
-  const zone3Start = nextSentenceEnd !== -1 ? nextSentenceEnd + 1 : currentSentenceEnd + 3;
-  const zone3End = Math.min(tokens.length - 1, startIdx + 50);
+  const zone3Start = nextSentenceEnd !== -1 ? nextSentenceEnd + 1 : currentSentenceEnd + 2;
+  // 비발화 삽입글을 제외한 실제 발화 토큰 120개 앞까지 범위 산정
+  let zone3End = zone3Start - 1;
+  let spokenBudget = 0;
+  for (let i = zone3Start; i < tokens.length && spokenBudget < 120; i++) {
+    zone3End = i;
+    if (!isSkippableToken(tokens[i])) spokenBudget++;
+  }
 
-  if (zone3Start <= zone3End && activeRecentSpoken.length >= 3) {
-    for (let s = activeRecentSpoken.length - 3; s >= 0; s--) {
-      const w1 = activeRecentSpoken[s];
-      const w2 = activeRecentSpoken[s + 1];
-      const w3 = activeRecentSpoken[s + 2];
-      // 3개 단어 중 최소 2개 이상은 2글자 이상이어야 유효
-      if ((w1.length >= 2 ? 1 : 0) + (w2.length >= 2 ? 1 : 0) + (w3.length >= 2 ? 1 : 0) < 2) {
-        continue;
+  if (zone3Start <= zone3End) {
+    // 3-A) 3어절 연속 일치 (중간 비발화/괄호 스킵)
+    if (activeRecentSpoken.length >= 3) {
+      for (let s = activeRecentSpoken.length - 3; s >= 0; s--) {
+        const w1 = activeRecentSpoken[s];
+        const w2 = activeRecentSpoken[s + 1];
+        const w3 = activeRecentSpoken[s + 2];
+        if ((w1.length >= 2 ? 1 : 0) + (w2.length >= 2 ? 1 : 0) + (w3.length >= 2 ? 1 : 0) < 2) {
+          continue;
+        }
+
+        for (let i = zone3Start; i <= zone3End - 2; i++) {
+          if (isSkippableToken(tokens[i])) continue;
+          if (isTokenMatch(tokens[i], w1)) {
+            const j = getNextSpokenIndex(tokens, i + 1);
+            if (j <= zone3End && isTokenMatch(tokens[j], w2)) {
+              const k = getNextSpokenIndex(tokens, j + 1);
+              if (k <= zone3End && isTokenMatch(tokens[k], w3)) {
+                return k;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3-B) 공백 무시 6음절 이상 연속 일치 (띄어쓰기/숫자/영문 변형에도 1~2문단 건너뛰기 즉시 복구)
+    const zone3SyllableHit = findSpacelessSyllableMatch(
+      spokenWords.slice(-7),
+      tokens,
+      zone3Start,
+      zone3End,
+      6,
+      false
+    );
+    if (zone3SyllableHit !== null) {
+      return zone3SyllableHit;
+    }
+
+    // 3-C) 중간 1단어 오인식/생략 허용 2개 핵심 내용어(총 5글자 이상) 순서 매칭 (거리 4토큰 이내)
+    const recentContentWords = activeRecentSpoken.filter(
+      (w) => w.length >= 2 && !KOREAN_STOPWORDS.has(w)
+    );
+    if (recentContentWords.length >= 2) {
+      const cw1 = recentContentWords[recentContentWords.length - 2];
+      const cw2 = recentContentWords[recentContentWords.length - 1];
+      if (cw1.length + cw2.length >= 5) {
+        for (let i = zone3Start; i <= zone3End - 1; i++) {
+          if (isSkippableToken(tokens[i])) continue;
+          if (isTokenMatch(tokens[i], cw1)) {
+            let steps = 0;
+            for (let j = i + 1; j <= zone3End && steps < 4; j++) {
+              if (isSkippableToken(tokens[j])) continue;
+              steps++;
+              if (isTokenMatch(tokens[j], cw2)) {
+                return j;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // [4단계: Zone 4 - 긴 대본 자동 광역 재동기화 (missedStreak >= 3일 때 발동)]
+  // 애드리브나 여러 문단 생략으로 추적 위치가 크게 벌어졌을 때 +350 ~ +900 발화 토큰까지
+  // 고신뢰 8음절 이상 공백 무시 앵커(1음절 오인식 보정 포함)로 현재 위치를 정확히 재포착!
+  // =========================================================================
+  if (missedStreak >= 3 && zone3End + 1 < tokens.length) {
+    const deepBudget = missedStreak >= 6 ? tokens.length : 400;
+    const zone4Start = zone3End + 1;
+    let zone4End = zone4Start - 1;
+    let deepSpokenCount = 0;
+    for (let i = zone4Start; i < tokens.length && deepSpokenCount < deepBudget; i++) {
+      zone4End = i;
+      if (!isSkippableToken(tokens[i])) deepSpokenCount++;
+    }
+
+    if (zone4Start <= zone4End) {
+      // 4-A) 8음절 이상 공백 무시 앵커 (1글자 오인식 보정 허용)
+      const deepSyllableHit = findSpacelessSyllableMatch(
+        spokenWords.slice(-10),
+        tokens,
+        zone4Start,
+        zone4End,
+        8,
+        true
+      );
+      if (deepSyllableHit !== null) {
+        return deepSyllableHit;
       }
 
-      for (let i = zone3Start; i <= zone3End - 2; i++) {
-        if (isTokenMatch(tokens[i], w1)) {
-          let j = getNextNonParentheticalIndex(tokens, i + 1);
-          if (i + 1 < tokens.length && tokens[i + 1].isParenthetical && isTokenMatch(tokens[i + 1], w2)) {
-            j = i + 1;
-          }
-          if (j <= zone3End && isTokenMatch(tokens[j], w2)) {
-            let k = getNextNonParentheticalIndex(tokens, j + 1);
-            if (j + 1 < tokens.length && tokens[j + 1].isParenthetical && isTokenMatch(tokens[j + 1], w3)) {
-              k = j + 1;
-            }
-            if (k <= zone3End && isTokenMatch(tokens[k], w3)) {
-              return k;
+      // 4-B) 3개 이상 고유 내용어가 6토큰 창 내에 순서대로 등장하는 경우
+      const deepContentWords = spokenWords
+        .slice(-8)
+        .filter((w) => w.length >= 2 && !KOREAN_STOPWORDS.has(w));
+      if (deepContentWords.length >= 3) {
+        const w1 = deepContentWords[deepContentWords.length - 3];
+        const w2 = deepContentWords[deepContentWords.length - 2];
+        const w3 = deepContentWords[deepContentWords.length - 1];
+        for (let i = zone4Start; i <= zone4End - 2; i++) {
+          if (isSkippableToken(tokens[i])) continue;
+          if (!isTokenMatch(tokens[i], w1)) continue;
+          let steps1 = 0;
+          for (let j = i + 1; j <= zone4End - 1 && steps1 < 4; j++) {
+            if (isSkippableToken(tokens[j])) continue;
+            steps1++;
+            if (!isTokenMatch(tokens[j], w2)) continue;
+            let steps2 = 0;
+            for (let k = j + 1; k <= zone4End && steps2 < 4; k++) {
+              if (isSkippableToken(tokens[k])) continue;
+              steps2++;
+              if (isTokenMatch(tokens[k], w3)) {
+                return k;
+              }
             }
           }
         }
@@ -2067,6 +2489,8 @@ export class SpeechTracker {
   private restartTimerId: ReturnType<typeof setTimeout> | null = null;
   private lastInterimTranscript: string = '';
   private lastInterimEmitTime: number = 0;
+  private lastFinalTailWords: string[] = [];
+  private lastFinalTime: number = 0;
 
   public language: string = 'ko-KR';
   private onResultCallback?: (transcript: string, isFinal: boolean) => void;
@@ -2103,28 +2527,46 @@ export class SpeechTracker {
         if (!rawTranscript) return;
 
         // 장시간 발화로 한 문장이 지나치게 길어져도 최근 14어절만 매칭에 사용해 O(1) 처리 유지
-        const words = rawTranscript.split(/\s+/);
-        const transcript = words.length > 14 ? words.slice(-14).join(' ') : rawTranscript;
-
+        const rawWords = rawTranscript.split(/\s+/).filter(Boolean);
         const now = performance.now();
+
+        // Chrome isFinal 경계 직후 1~3어절짜리 짧은 새 구절이 들어오면 직전 문장 끝 3어절을 붙여 문맥 끊김 방지
+        let effectiveWords = rawWords;
+        if (
+          rawWords.length < 4 &&
+          this.lastFinalTailWords.length > 0 &&
+          now - this.lastFinalTime < 3500
+        ) {
+          effectiveWords = [...this.lastFinalTailWords, ...rawWords];
+        }
+        const transcript =
+          effectiveWords.length > 14 ? effectiveWords.slice(-14).join(' ') : effectiveWords.join(' ');
+
         if (!isFinal) {
-          // Chrome이 동일한 interim 결과를 중복/과다 발송할 때 필터링 및 60ms 쓰로틀링
+          // Chrome이 동일한 interim 결과를 중복/과다 발송할 때 필터링 및 50ms 쓰로틀링
           if (transcript === this.lastInterimTranscript) return;
-          if (now - this.lastInterimEmitTime < 60) return;
+          if (now - this.lastInterimEmitTime < 50) return;
           this.lastInterimTranscript = transcript;
           this.lastInterimEmitTime = now;
         } else {
           this.lastInterimTranscript = '';
           this.lastInterimEmitTime = now;
+          this.lastFinalTailWords = rawWords.slice(-3);
+          this.lastFinalTime = now;
         }
+
+        // 실시간 음성인식 미니바용 경량 전역 상태 갱신 (React 리렌더링 0회!)
+        globalAudioState.lastTranscript =
+          rawTranscript.length > 34 ? '…' + rawTranscript.slice(-33) : rawTranscript;
+        globalAudioState.lastTranscriptTime = now;
+        globalAudioState.lastVoiceTime = now;
 
         if (this.onResultCallback) {
           this.onResultCallback(transcript, isFinal);
         }
 
-        // Chrome Web Speech API는 continuous 모드에서 results 배열이 계속 누적되면
-        // 몇 분 뒤 심각한 메모리/지연 버벅임을 유발하므로, 문장 확정(isFinal) 시점에 버퍼를 주기적으로 비워 재시작
-        if (isFinal && event.results.length >= 35 && this.isListeningRequested) {
+        // Chrome Web Speech API 메모리 누적 방지용 버퍼 리사이클 (45결과마다 문장 끝에서만 재시작)
+        if (isFinal && event.results.length >= 45 && this.isListeningRequested) {
           try {
             this.recognition.stop();
           } catch (e) {}
@@ -2175,7 +2617,7 @@ export class SpeechTracker {
                 this.recognition.start();
               } catch (e) {}
             }
-          }, 120);
+          }, 60);
         } else {
           if (this.onStateChangeCallback) {
             this.onStateChangeCallback(false);
@@ -2327,6 +2769,10 @@ export class SpeechTracker {
     this.isListeningRequested = true;
     this.lastInterimTranscript = '';
     this.lastInterimEmitTime = 0;
+    this.lastFinalTailWords = [];
+    this.lastFinalTime = 0;
+    globalAudioState.lastTranscript = '';
+    globalAudioState.matchStatus = 'idle';
 
     // 항상 경량 오디오 미터를 구동하여 globalAudioState.volume/lastVoiceTime을 유지 (React 상태 업데이트 없이!)
     await this.startAudioMeter(onVolume, sessionId);
@@ -2360,6 +2806,9 @@ export class SpeechTracker {
     this.startSessionId++;
     this.isListeningRequested = false;
     this.lastInterimTranscript = '';
+    this.lastFinalTailWords = [];
+    globalAudioState.lastTranscript = '';
+    globalAudioState.matchStatus = 'idle';
     if (this.restartTimerId) {
       clearTimeout(this.restartTimerId);
       this.restartTimerId = null;

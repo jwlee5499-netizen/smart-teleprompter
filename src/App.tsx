@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Script, PrompterSettings, PrompterMode, CloudSyncConfig, PrompterBackupPayload } from './types';
-import { tokenizeScript, findMatchingTokenIndex, SpeechTracker } from './utils/speechRecognition';
+import { tokenizeScript, findMatchingTokenIndex, SpeechTracker, globalAudioState } from './utils/speechRecognition';
 import {
   loadCloudSyncConfig,
   saveCloudSyncConfig,
@@ -140,6 +140,7 @@ export function App() {
   hasSpokenStartedRef.current = hasSpokenStarted;
   const hoveredTokenIndexRef = useRef<number | null>(null);
   const lastManualJumpTimeRef = useRef<number>(0);
+  const missedMatchStreakRef = useRef<number>(0);
 
   // Active Script
   const activeScript = scripts.find((s) => s.id === currentScriptId) || scripts[0];
@@ -177,6 +178,7 @@ export function App() {
     if (targetSentence && targetSentence.tokens.length > 0) {
       const targetTokenIdx = targetSentence.tokens[0].index;
       lastManualJumpTimeRef.current = performance.now();
+      missedMatchStreakRef.current = 0;
       tokenIndexRef.current = targetTokenIdx;
       hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(targetTokenIdx);
@@ -196,6 +198,7 @@ export function App() {
     if (targetSentence && targetSentence.tokens.length > 0) {
       const targetTokenIdx = targetSentence.tokens[0].index;
       lastManualJumpTimeRef.current = performance.now();
+      missedMatchStreakRef.current = 0;
       tokenIndexRef.current = targetTokenIdx;
       hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(targetTokenIdx);
@@ -335,9 +338,17 @@ export function App() {
           return;
         }
 
-        const matchIdx = findMatchingTokenIndex(transcript, tokens, tokenIndexRef.current);
+        const matchIdx = findMatchingTokenIndex(
+          transcript,
+          tokens,
+          tokenIndexRef.current,
+          missedMatchStreakRef.current
+        );
         if (matchIdx !== null && matchIdx >= tokenIndexRef.current) {
+          const jumpDist = matchIdx - tokenIndexRef.current;
           tokenIndexRef.current = matchIdx;
+          missedMatchStreakRef.current = 0;
+          globalAudioState.matchStatus = jumpDist >= 15 ? 'resyncing' : 'matched';
           // 첫 발화 전환 시에만 단 1회 React 상태 갱신, 이후 발화 중에는 리렌더링 0회로 명령형 엔진에 직결!
           if (!hasSpokenStartedRef.current) {
             hasSpokenStartedRef.current = true;
@@ -346,6 +357,10 @@ export function App() {
           if (speechMatchHandlerRef.current) {
             speechMatchHandlerRef.current(matchIdx);
           }
+        } else {
+          missedMatchStreakRef.current = Math.min(20, missedMatchStreakRef.current + 1);
+          globalAudioState.matchStatus =
+            missedMatchStreakRef.current >= 3 ? 'resyncing' : 'searching';
         }
       },
       (error: string) => {
@@ -389,6 +404,8 @@ export function App() {
 
   const handleReset = useCallback(() => {
     lastManualJumpTimeRef.current = performance.now();
+    missedMatchStreakRef.current = 0;
+    globalAudioState.matchStatus = 'idle';
     setIsPlaying(true);
     hasSpokenStartedRef.current = false;
     setHasSpokenStarted(false);
@@ -410,6 +427,8 @@ export function App() {
 
   const handleStartPrompter = useCallback(() => {
     lastManualJumpTimeRef.current = performance.now();
+    missedMatchStreakRef.current = 0;
+    globalAudioState.matchStatus = 'idle';
     setMode('prompt');
     setIsPlaying(true);
     hasSpokenStartedRef.current = false;
@@ -434,6 +453,8 @@ export function App() {
   // 마우스로 특정 문장을 클릭하거나 휠로 위치를 지정했을 때 호출 (클릭한 문장을 읽는 위치에 올리고 강사가 말할 때까지 대기)
   const handleSelectTokenIndex = useCallback((index: number, startPlaying: boolean = false) => {
     lastManualJumpTimeRef.current = performance.now();
+    missedMatchStreakRef.current = 0;
+    globalAudioState.matchStatus = 'idle';
     tokenIndexRef.current = index;
     hasSpokenStartedRef.current = false;
     setCurrentSpokenTokenIndex(index);

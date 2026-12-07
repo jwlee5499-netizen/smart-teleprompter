@@ -40,7 +40,9 @@ export interface WordToken {
   sentenceIndex: number;
   color?: string;            // 출연자/강조 텍스트 색상 (Hex 코드)
   isParenthetical?: boolean; // 괄호 안에 포함된 지문/참고사항 단어 여부 (발화 스킵 대응)
+  isNonSpoken?: boolean;     // 인트로/바디/인써트/자막 등 비발화 삽입 텍스트 여부 (음성 매칭 및 상한선 스킵)
   altCleanWord?: string;     // 괄호 내 부가 영단어/약어 등 보조 매칭 단어
+  phoneticWords?: string[];  // 숫자(2026->이천이십육)/영문약어(AI->에이아이) 한글 발음 보조 매칭 목록
 }
 
 export interface ScriptLine {
