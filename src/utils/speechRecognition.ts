@@ -848,7 +848,10 @@ export class SpeechTracker {
   private audioContext: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private microphoneStream: MediaStream | null = null;
-  private animFrameId: number | null = null;
+  private volumeIntervalId: ReturnType<typeof setInterval> | null = null;
+  private restartTimerId: ReturnType<typeof setTimeout> | null = null;
+  private lastInterimTranscript: string = '';
+  private lastInterimEmitTime: number = 0;
 
   public language: string = 'ko-KR';
   private onResultCallback?: (transcript: string, isFinal: boolean) => void;
@@ -879,11 +882,37 @@ export class SpeechTracker {
         if (latestIdx < event.resultIndex) return;
 
         const latestItem = event.results[latestIdx];
-        const transcript = (latestItem[0]?.transcript || '').trim();
+        const rawTranscript = (latestItem[0]?.transcript || '').trim();
         const isFinal = !!latestItem.isFinal;
 
-        if (transcript && this.onResultCallback) {
+        if (!rawTranscript) return;
+
+        // 장시간 발화로 한 문장이 지나치게 길어져도 최근 14어절만 매칭에 사용해 O(1) 처리 유지
+        const words = rawTranscript.split(/\s+/);
+        const transcript = words.length > 14 ? words.slice(-14).join(' ') : rawTranscript;
+
+        const now = performance.now();
+        if (!isFinal) {
+          // Chrome이 동일한 interim 결과를 중복/과다 발송할 때 필터링 및 60ms 쓰로틀링
+          if (transcript === this.lastInterimTranscript) return;
+          if (now - this.lastInterimEmitTime < 60) return;
+          this.lastInterimTranscript = transcript;
+          this.lastInterimEmitTime = now;
+        } else {
+          this.lastInterimTranscript = '';
+          this.lastInterimEmitTime = now;
+        }
+
+        if (this.onResultCallback) {
           this.onResultCallback(transcript, isFinal);
+        }
+
+        // Chrome Web Speech API는 continuous 모드에서 results 배열이 계속 누적되면
+        // 몇 분 뒤 심각한 메모리/지연 버벅임을 유발하므로, 문장 확정(isFinal) 시점에 버퍼를 주기적으로 비워 재시작
+        if (isFinal && event.results.length >= 35 && this.isListeningRequested) {
+          try {
+            this.recognition.stop();
+          } catch (e) {}
         }
       };
 
@@ -918,8 +947,13 @@ export class SpeechTracker {
       };
 
       this.recognition.onend = () => {
+        if (this.restartTimerId) {
+          clearTimeout(this.restartTimerId);
+          this.restartTimerId = null;
+        }
         if (this.isListeningRequested) {
-          setTimeout(() => {
+          this.restartTimerId = setTimeout(() => {
+            this.restartTimerId = null;
             if (this.isListeningRequested && this.recognition) {
               try {
                 this.recognition.lang = this.language;
@@ -960,9 +994,9 @@ export class SpeechTracker {
   private cleanupAudioMeter() {
     globalAudioState.volume = 0;
 
-    if (this.animFrameId) {
-      cancelAnimationFrame(this.animFrameId);
-      this.animFrameId = null;
+    if (this.volumeIntervalId) {
+      clearInterval(this.volumeIntervalId);
+      this.volumeIntervalId = null;
     }
 
     if (this.microphoneStream) {
@@ -980,7 +1014,7 @@ export class SpeechTracker {
     this.analyser = null;
   }
 
-  public async startAudioMeter(onVolume: (vol: number) => void, sessionId?: number): Promise<boolean> {
+  public async startAudioMeter(onVolume?: (vol: number) => void, sessionId?: number): Promise<boolean> {
     this.onVolumeChangeCallback = onVolume;
     this.cleanupAudioMeter();
 
@@ -1003,16 +1037,22 @@ export class SpeechTracker {
           this.audioContext = ctx;
           const source = ctx.createMediaStreamSource(stream);
           const analyser = ctx.createAnalyser();
-          analyser.fftSize = 256;
+          analyser.fftSize = 128;
           this.analyser = analyser;
           source.connect(analyser);
 
           const dataArray = new Uint8Array(analyser.frequencyBinCount);
-          let lastReportTime = 0;
           let lastReportedVol = 0;
 
-          const checkVolume = () => {
-            if (!this.analyser || !this.isListeningRequested) return;
+          // 60~144Hz rAF 대신 10Hz(100ms) 경량 인터벌로 FFT를 측정해 메인 스레드 CPU 부하 85%+ 절감
+          this.volumeIntervalId = setInterval(() => {
+            if (!this.analyser || !this.isListeningRequested) {
+              if (this.volumeIntervalId) {
+                clearInterval(this.volumeIntervalId);
+                this.volumeIntervalId = null;
+              }
+              return;
+            }
 
             this.analyser.getByteFrequencyData(dataArray);
             let sum = 0;
@@ -1022,30 +1062,16 @@ export class SpeechTracker {
             const average = sum / dataArray.length;
             const vol = Math.min(100, Math.round((average / 128) * 100));
 
-            const now = performance.now();
             globalAudioState.volume = vol;
             if (vol > 4) {
-              globalAudioState.lastVoiceTime = now;
+              globalAudioState.lastVoiceTime = performance.now();
             }
 
-            // Throttle volume callbacks to ~12fps (80ms) unless volume drops to 0 or changes by >= 15%
-            // This prevents 60-144Hz React state re-rendering lag while keeping LED meters responsive
-            if (this.onVolumeChangeCallback) {
-              if (
-                now - lastReportTime >= 80 ||
-                (vol === 0 && lastReportedVol !== 0) ||
-                Math.abs(vol - lastReportedVol) >= 15
-              ) {
-                lastReportTime = now;
-                lastReportedVol = vol;
-                this.onVolumeChangeCallback(vol);
-              }
+            if (this.onVolumeChangeCallback && vol !== lastReportedVol) {
+              lastReportedVol = vol;
+              this.onVolumeChangeCallback(vol);
             }
-
-            this.animFrameId = requestAnimationFrame(checkVolume);
-          };
-
-          checkVolume();
+          }, 100);
         }
         return true;
       }
@@ -1084,10 +1110,11 @@ export class SpeechTracker {
     this.onErrorCallback = onError;
     this.onStateChangeCallback = onStateChange;
     this.isListeningRequested = true;
+    this.lastInterimTranscript = '';
+    this.lastInterimEmitTime = 0;
 
-    if (onVolume) {
-      await this.startAudioMeter(onVolume, sessionId);
-    }
+    // 항상 경량 오디오 미터를 구동하여 globalAudioState.volume/lastVoiceTime을 유지 (React 상태 업데이트 없이!)
+    await this.startAudioMeter(onVolume, sessionId);
 
     // 비동기 마이크 초기화 중 stop()이나 다른 start()가 호출되었으면 음성인식을 시작하지 않음
     if (!this.isListeningRequested || sessionId !== this.startSessionId) {
@@ -1117,6 +1144,11 @@ export class SpeechTracker {
   public stop() {
     this.startSessionId++;
     this.isListeningRequested = false;
+    this.lastInterimTranscript = '';
+    if (this.restartTimerId) {
+      clearTimeout(this.restartTimerId);
+      this.restartTimerId = null;
+    }
     this.cleanupAudioMeter();
 
     if (this.recognition) {

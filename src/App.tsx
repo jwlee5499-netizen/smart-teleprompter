@@ -93,11 +93,9 @@ export function App() {
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isListening, setIsListening] = useState<boolean>(false);
   const [hasSpokenStarted, setHasSpokenStarted] = useState<boolean>(false);
-  const [audioVolume, setAudioVolume] = useState<number>(0);
   const [speechError, setSpeechError] = useState<string | null>(null);
 
   const [currentSpokenTokenIndex, setCurrentSpokenTokenIndex] = useState<number>(0);
-  const [speechMatchCount, setSpeechMatchCount] = useState<number>(0);
   const [manualJumpRevision, setManualJumpRevision] = useState<number>(0);
   const [resetRevision, setResetRevision] = useState<number>(0);
 
@@ -134,10 +132,12 @@ export function App() {
     };
   }, []);
 
-  // Refs for real-time speech & mouse interaction
+  // Refs for real-time speech & mouse interaction (Single Source of Truth without triggering App re-renders)
   const speechTrackerRef = useRef<SpeechTracker | null>(null);
-  const tokenIndexRef = useRef<number>(currentSpokenTokenIndex);
-  tokenIndexRef.current = currentSpokenTokenIndex;
+  const speechMatchHandlerRef = useRef<((tokenIdx: number) => void) | null>(null);
+  const tokenIndexRef = useRef<number>(0);
+  const hasSpokenStartedRef = useRef<boolean>(hasSpokenStarted);
+  hasSpokenStartedRef.current = hasSpokenStarted;
   const hoveredTokenIndexRef = useRef<number | null>(null);
   const lastManualJumpTimeRef = useRef<number>(0);
 
@@ -149,45 +149,49 @@ export function App() {
     return tokenizeScript(activeScript?.content || '');
   }, [activeScript?.content]);
 
-  // Current active sentence index (0 ~ sentenceLines.length - 1)
-  const activeSentenceIndex = useMemo(() => {
-    const sIdx = tokens[currentSpokenTokenIndex]?.sentenceIndex;
+  // Helper: read current active sentence index directly from tokenIndexRef (zero React re-render overhead)
+  const getCurrentSentenceIndex = useCallback(() => {
+    const sIdx = tokens[tokenIndexRef.current]?.sentenceIndex;
     return typeof sIdx === 'number' && sIdx >= 0 ? sIdx : 0;
-  }, [tokens, currentSpokenTokenIndex]);
+  }, [tokens]);
 
   // NG 대처: 왼쪽 화살표(←) 누르면 정확히 '한 문장 위로' 이동 (다시 말하기 시작할 때까지 대기)
   const handleRewindLine = useCallback(() => {
     if (sentenceLines.length === 0) return;
 
-    const targetSentenceIdx = Math.max(0, activeSentenceIndex - 1);
+    const currentSentenceIdx = getCurrentSentenceIndex();
+    const targetSentenceIdx = Math.max(0, currentSentenceIdx - 1);
     const targetSentence = sentenceLines[targetSentenceIdx];
 
     if (targetSentence && targetSentence.tokens.length > 0) {
       const targetTokenIdx = targetSentence.tokens[0].index;
       lastManualJumpTimeRef.current = performance.now();
       tokenIndexRef.current = targetTokenIdx;
+      hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(targetTokenIdx);
       setHasSpokenStarted(false);
       setManualJumpRevision((r) => r + 1);
     }
-  }, [activeSentenceIndex, sentenceLines]);
+  }, [getCurrentSentenceIndex, sentenceLines]);
 
   // 오른쪽 화살표(→): 한 문장 아래로 이동
   const handleAdvanceLine = useCallback(() => {
     if (sentenceLines.length === 0) return;
 
-    const targetSentenceIdx = Math.min(sentenceLines.length - 1, activeSentenceIndex + 1);
+    const currentSentenceIdx = getCurrentSentenceIndex();
+    const targetSentenceIdx = Math.min(sentenceLines.length - 1, currentSentenceIdx + 1);
     const targetSentence = sentenceLines[targetSentenceIdx];
 
     if (targetSentence && targetSentence.tokens.length > 0) {
       const targetTokenIdx = targetSentence.tokens[0].index;
       lastManualJumpTimeRef.current = performance.now();
       tokenIndexRef.current = targetTokenIdx;
+      hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(targetTokenIdx);
       setHasSpokenStarted(false);
       setManualJumpRevision((r) => r + 1);
     }
-  }, [activeSentenceIndex, sentenceLines]);
+  }, [getCurrentSentenceIndex, sentenceLines]);
 
   // Save scripts to localStorage safely
   useEffect(() => {
@@ -307,7 +311,7 @@ export function App() {
     }
   }, [settings.voiceLanguage]);
 
-  // Function to start speech recognition
+  // Function to start speech recognition (발화 중 App/PrompterScreen React 리렌더링 0회!)
   const startListening = useCallback(() => {
     const tracker = speechTrackerRef.current;
     if (!tracker) return;
@@ -322,11 +326,15 @@ export function App() {
 
         const matchIdx = findMatchingTokenIndex(transcript, tokens, tokenIndexRef.current);
         if (matchIdx !== null && matchIdx >= tokenIndexRef.current) {
-          // 실제로 대본의 단어가 읽힌 것이 확인되었을 때만 스크롤 허용 및 목표 위치 갱신!
-          setHasSpokenStarted(true);
           tokenIndexRef.current = matchIdx;
-          setCurrentSpokenTokenIndex(matchIdx);
-          setSpeechMatchCount((c) => c + 1);
+          // 첫 발화 전환 시에만 단 1회 React 상태 갱신, 이후 발화 중에는 리렌더링 0회로 명령형 엔진에 직결!
+          if (!hasSpokenStartedRef.current) {
+            hasSpokenStartedRef.current = true;
+            setHasSpokenStarted(true);
+          }
+          if (speechMatchHandlerRef.current) {
+            speechMatchHandlerRef.current(matchIdx);
+          }
         }
       },
       (error: string) => {
@@ -334,9 +342,6 @@ export function App() {
       },
       (listening: boolean) => {
         setIsListening(listening);
-      },
-      (vol: number) => {
-        setAudioVolume(vol);
       }
     );
   }, [tokens]);
@@ -351,7 +356,6 @@ export function App() {
     } else {
       tracker.stop();
       setIsListening(false);
-      setAudioVolume(0);
     }
   }, [mode, isPlaying, settings.voiceTracking, startListening]);
 
@@ -363,6 +367,7 @@ export function App() {
         const startTokenIdx = hoveredTokenIndexRef.current;
         lastManualJumpTimeRef.current = performance.now();
         tokenIndexRef.current = startTokenIdx;
+        hasSpokenStartedRef.current = false;
         setCurrentSpokenTokenIndex(startTokenIdx);
         setHasSpokenStarted(false);
         setManualJumpRevision((r) => r + 1);
@@ -374,10 +379,10 @@ export function App() {
   const handleReset = useCallback(() => {
     lastManualJumpTimeRef.current = performance.now();
     setIsPlaying(true);
+    hasSpokenStartedRef.current = false;
     setHasSpokenStarted(false);
     tokenIndexRef.current = 0;
     setCurrentSpokenTokenIndex(0);
-    setSpeechMatchCount(0);
     setManualJumpRevision(0);
     setResetRevision((r) => r + 1);
     setElapsedSeconds(0);
@@ -386,6 +391,7 @@ export function App() {
 
   const handleBackToEdit = useCallback(() => {
     setIsPlaying(false);
+    hasSpokenStartedRef.current = false;
     setHasSpokenStarted(false);
     setMode('edit');
     setSpeechError(null);
@@ -395,10 +401,10 @@ export function App() {
     lastManualJumpTimeRef.current = performance.now();
     setMode('prompt');
     setIsPlaying(true);
+    hasSpokenStartedRef.current = false;
     setHasSpokenStarted(false); // 강사가 처음 말하기 전에는 절대 혼자 스크롤되지 않음!
     tokenIndexRef.current = 0;
     setCurrentSpokenTokenIndex(0);
-    setSpeechMatchCount(0);
     setManualJumpRevision(0);
     setResetRevision((r) => r + 1);
     setElapsedSeconds(0);
@@ -418,6 +424,7 @@ export function App() {
   const handleSelectTokenIndex = useCallback((index: number, startPlaying: boolean = false) => {
     lastManualJumpTimeRef.current = performance.now();
     tokenIndexRef.current = index;
+    hasSpokenStartedRef.current = false;
     setCurrentSpokenTokenIndex(index);
     setHasSpokenStarted(false);
     setManualJumpRevision((r) => r + 1);
@@ -430,12 +437,13 @@ export function App() {
   const handleSyncGuideTokenIndex = useCallback((index: number, isManualSeek: boolean = false) => {
     if (isManualSeek) {
       tokenIndexRef.current = index;
+      hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(index);
       lastManualJumpTimeRef.current = performance.now();
       setHasSpokenStarted(false); // 수동 스크롤/휠로 위치를 바꾼 경우 화자가 다시 읽을 때까지 대기
     } else if (index > tokenIndexRef.current) {
+      // 수동 자동 스크롤 모드 중에는 ref만 조용히 동기화해 불필요한 App/PrompterScreen 리렌더링 차단
       tokenIndexRef.current = index;
-      setCurrentSpokenTokenIndex(index);
     }
   }, []);
 
@@ -577,10 +585,10 @@ export function App() {
   const handleSelectScript = (id: string) => {
     setCurrentScriptId(id);
     setIsPlaying(false);
+    hasSpokenStartedRef.current = false;
     setHasSpokenStarted(false);
     tokenIndexRef.current = 0;
     setCurrentSpokenTokenIndex(0);
-    setSpeechMatchCount(0);
     setManualJumpRevision(0);
     setResetRevision((r) => r + 1);
     setElapsedSeconds(0);
@@ -647,14 +655,13 @@ export function App() {
             tokens={tokens}
             chapters={chapters}
             currentSpokenTokenIndex={currentSpokenTokenIndex}
-            speechMatchCount={speechMatchCount}
             manualJumpRevision={manualJumpRevision}
             resetRevision={resetRevision}
             isSettingsOpen={isAnyModalOpen}
             hasSpokenStarted={hasSpokenStarted}
             isPlaying={isPlaying}
-            audioVolume={audioVolume}
             settings={settings}
+            speechMatchHandlerRef={speechMatchHandlerRef}
             onUpdateProgress={handleUpdateProgress}
             onSelectTokenIndex={handleSelectTokenIndex}
             onSyncGuideTokenIndex={handleSyncGuideTokenIndex}
@@ -676,7 +683,6 @@ export function App() {
             progressPercent={progressPercent}
             isListening={isListening}
             onToggleVoiceTracking={handleToggleVoiceTracking}
-            audioVolume={audioVolume}
             speechError={speechError}
             onRetryMic={startListening}
             onRewindLine={handleRewindLine}

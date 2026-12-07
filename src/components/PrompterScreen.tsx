@@ -8,14 +8,13 @@ interface PrompterScreenProps {
   tokens: WordToken[];
   chapters?: ChapterMarker[];
   currentSpokenTokenIndex: number;
-  speechMatchCount: number;
   manualJumpRevision: number;
   resetRevision: number;
   isSettingsOpen?: boolean;
   hasSpokenStarted: boolean;
   isPlaying: boolean;
-  audioVolume?: number;
   settings: PrompterSettings;
+  speechMatchHandlerRef?: React.MutableRefObject<((tokenIdx: number) => void) | null>;
   onUpdateProgress: (percent: number) => void;
   onSelectTokenIndex: (index: number, startPlaying?: boolean) => void;
   onSyncGuideTokenIndex?: (index: number, isManualSeek?: boolean) => void;
@@ -30,14 +29,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   tokens,
   chapters = [],
   currentSpokenTokenIndex,
-  speechMatchCount,
   manualJumpRevision,
   resetRevision,
   isSettingsOpen = false,
   hasSpokenStarted,
   isPlaying,
-  audioVolume = 0,
   settings,
+  speechMatchHandlerRef,
   onUpdateProgress,
   onSelectTokenIndex,
   onSyncGuideTokenIndex,
@@ -60,6 +58,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
   // Broadcast Predictive Continuous Scroll Engine Refs
   const scrollYRef = useRef<number>(0);
+  const lastAppliedScrollYRef = useRef<number>(-1);
   const velocityRef = useRef<number>(0);
   const confirmedTargetYRef = useRef<number>(0);
   const predictedTargetYRef = useRef<number>(0);
@@ -67,6 +66,25 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   const manualTargetYRef = useRef<number>(0);
   const isGlidingManualRef = useRef<boolean>(false);
   const shouldSyncGuideOnGlideEndRef = useRef<boolean>(false);
+
+  // Zero-Layout-Thrashing Pre-computed Layout Cache Refs
+  const maxScrollYRef = useRef<number>(0);
+  const tokenYCacheRef = useRef<Float32Array>(new Float32Array(0));
+  const layoutCacheValidRef = useRef<boolean>(false);
+
+  // Stable refs for scrollLoop so rAF never tears down/restarts mid-playback
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const hasSpokenStartedRef = useRef<boolean>(hasSpokenStarted);
+  hasSpokenStartedRef.current = hasSpokenStarted;
+  const voiceTrackingRef = useRef<boolean>(settings.voiceTracking);
+  voiceTrackingRef.current = settings.voiceTracking;
+  const scrollSpeedRef = useRef<number>(settings.scrollSpeed);
+  scrollSpeedRef.current = settings.scrollSpeed;
+  const onUpdateProgressRef = useRef(onUpdateProgress);
+  onUpdateProgressRef.current = onUpdateProgress;
+  const onSyncGuideTokenIndexRef = useRef(onSyncGuideTokenIndex);
+  onSyncGuideTokenIndexRef.current = onSyncGuideTokenIndex;
 
   // Real-time Speaker Pace Prediction Refs (px/sec)
   const predictedSpeedRef = useRef<number>(Math.max(28, lineHeightPx * 0.40));
@@ -78,14 +96,12 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   const animFrameRef = useRef<number | null>(null);
   const lastReportedProgressRef = useRef<number>(-1);
   const currentTokenIdxRef = useRef<number>(currentSpokenTokenIndex);
-  currentTokenIdxRef.current = currentSpokenTokenIndex;
-  const audioVolumeRef = useRef<number>(audioVolume);
-  audioVolumeRef.current = audioVolume;
   const manualSyncTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   // Trim stale DOM element refs when script changes
   useEffect(() => {
     tokenElementsRef.current.length = tokens.length;
+    layoutCacheValidRef.current = false;
   }, [tokens]);
 
   // Clean up debounce timer on unmount
@@ -94,13 +110,6 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       if (manualSyncTimerRef.current) clearTimeout(manualSyncTimerRef.current);
     };
   }, []);
-
-  // Track microphone vocal activity so continuous predictive glide stays alive while speaking
-  useEffect(() => {
-    if (audioVolume > 5) {
-      lastActiveVoiceTimeRef.current = performance.now();
-    }
-  }, [audioVolume]);
 
   // UI state
   const [isChapterDrawerOpen, setIsChapterDrawerOpen] = useState(false);
@@ -116,22 +125,54 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     }
   }, [isPlaying, hasSpokenStarted, onHoverTokenIndex]);
 
-  // Helper: get un-scrolled document Y coordinate that centers a given DOM element at the reading guide line
-  const getElementTargetY = useCallback(
-    (el: HTMLElement): number => {
-      const viewport = viewportRef.current;
-      if (!viewport) return 0;
-      const guideY = viewport.clientHeight * (settings.guidePosition / 100);
-      const viewportRect = viewport.getBoundingClientRect();
-      const elRect = el.getBoundingClientRect();
-      const visualCenterY = elRect.top + elRect.height / 2 - viewportRect.top;
-      return Math.max(0, scrollYRef.current + (visualCenterY - guideY));
-    },
-    [settings.guidePosition]
-  );
+  /**
+   * 전체 대본의 DOM 좌표 및 최대 스크롤 높이를 단 한 번의 일괄 패스로 사전 계산해 Float32Array 캐시에 저장합니다.
+   * 이후 음성인식 매칭·스크롤 루프·가이드라인 역탐색 중에는 getBoundingClientRect() / scrollHeight 호출이 0회 발생하여
+   * 장시간·장문 대본 진행 시에도 강제 동기 레이아웃(Layout Thrashing) 버벅임이 완전히 사라집니다.
+   */
+  const rebuildLayoutCache = useCallback(() => {
+    const viewport = viewportRef.current;
+    const track = contentTrackRef.current;
+    if (!viewport || !track) return;
+
+    const viewportHeight = viewport.clientHeight;
+    const trackHeight = track.scrollHeight;
+    maxScrollYRef.current = Math.max(0, trackHeight - viewportHeight);
+
+    const len = tokens.length;
+    if (len === 0) {
+      tokenYCacheRef.current = new Float32Array(0);
+      layoutCacheValidRef.current = true;
+      return;
+    }
+
+    const guideY = viewportHeight * (settings.guidePosition / 100);
+    const viewportTop = viewport.getBoundingClientRect().top;
+    const currentScrollY = scrollYRef.current;
+
+    const cache =
+      tokenYCacheRef.current.length === len ? tokenYCacheRef.current : new Float32Array(len);
+
+    let lastValidY = 0;
+    for (let i = 0; i < len; i++) {
+      const el = tokenElementsRef.current[i];
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        const visualCenterY = rect.top + rect.height / 2 - viewportTop;
+        const y = Math.max(0, currentScrollY + (visualCenterY - guideY));
+        cache[i] = y;
+        lastValidY = y;
+      } else {
+        cache[i] = lastValidY;
+      }
+    }
+
+    tokenYCacheRef.current = cache;
+    layoutCacheValidRef.current = true;
+  }, [tokens, settings.guidePosition]);
 
   /**
-   * Compute continuous target scrollY and strict unread-text ceiling for a token:
+   * Compute continuous target scrollY and strict unread-text ceiling for a token (O(1) cached lookup, 0 DOM reads):
    * - confirmedY: 현재 읽고 있는 문장/줄이 가이드라인 안에 안정적으로 머물도록 진행률을 계산하며,
    *   문장(또는 줄)을 다 읽는 순간 다음 읽어야 할 문장(nextSentenceY)이 정확히 가이드라인 중앙에 오도록 전환합니다.
    * - safeCeilingY: 아직 읽지 않은 다음 줄/다음 문장(hardBoundaryY)을 절대 넘지 않도록 엄격히 잠가서,
@@ -142,47 +183,40 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       tokenIdx: number,
       includeIntraLineProgress: boolean
     ): { confirmedY: number; safeCeilingY: number } | null => {
-      const viewport = viewportRef.current;
-      if (!viewport || tokens.length === 0) return null;
+      if (tokens.length === 0) return null;
+
+      if (!layoutCacheValidRef.current || tokenYCacheRef.current.length !== tokens.length) {
+        rebuildLayoutCache();
+      }
+      const yCache = tokenYCacheRef.current;
+      if (yCache.length !== tokens.length) return null;
 
       const clampedIdx = Math.max(0, Math.min(tokens.length - 1, tokenIdx));
-      const tokenEl = tokenElementsRef.current[clampedIdx];
       const tok = tokens[clampedIdx];
-      const sentenceEl = tok ? sentenceElementsRef.current.get(tok.sentenceIndex) : null;
-      const baseEl = tokenEl || sentenceEl;
+      const currentRowY = yCache[clampedIdx];
 
-      if (!baseEl) return null;
-
-      const currentRowY = getElementTargetY(baseEl);
-
-      if (!includeIntraLineProgress || !tokenEl) {
+      if (!includeIntraLineProgress) {
         return {
           confirmedY: currentRowY,
           safeCeilingY: currentRowY,
         };
       }
 
-      // Find the start of the current visual row and the start of the next visual row
+      // Find the start of the current visual row and the start of the next visual row (pure Float32Array scan)
       let rowStartIdx = clampedIdx;
-      while (rowStartIdx > 0) {
-        const prevEl = tokenElementsRef.current[rowStartIdx - 1];
-        if (!prevEl || Math.abs(getElementTargetY(prevEl) - currentRowY) > 10) {
-          break;
-        }
+      while (rowStartIdx > 0 && Math.abs(yCache[rowStartIdx - 1] - currentRowY) <= 10) {
         rowStartIdx--;
       }
 
       let nextRowStartIdx = -1;
       let nextRowY = currentRowY + lineHeightPx;
-      for (let i = clampedIdx + 1; i < Math.min(tokens.length, clampedIdx + 25); i++) {
-        const nextEl = tokenElementsRef.current[i];
-        if (nextEl) {
-          const y = getElementTargetY(nextEl);
-          if (y > currentRowY + 10) {
-            nextRowStartIdx = i;
-            nextRowY = y;
-            break;
-          }
+      const scanLimit = Math.min(tokens.length, clampedIdx + 30);
+      for (let i = clampedIdx + 1; i < scanLimit; i++) {
+        const y = yCache[i];
+        if (y > currentRowY + 10) {
+          nextRowStartIdx = i;
+          nextRowY = y;
+          break;
         }
       }
 
@@ -208,22 +242,12 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
       const isAtSentenceEnd = clampedIdx >= lastNonParenSentenceTokenIdx;
 
-      // 2. 다음 문장의 첫 번째 어절 및 DOM 위치 확인 (첫 번째 어절 span 우선 타겟팅)
-      let nextSentenceFirstTokenIdx = -1;
+      // 2. 다음 문장의 첫 번째 발화 어절 Y 좌표 확인 (사전 계산된 캐시에서 O(1) 조회)
+      let nextSentenceY = -1;
       for (let i = sentenceEndIdx + 1; i < tokens.length; i++) {
         if (tokens[i].sentenceIndex > currentSentenceIdx && !tokens[i].isParenthetical) {
-          nextSentenceFirstTokenIdx = i;
+          nextSentenceY = yCache[i];
           break;
-        }
-      }
-
-      let nextSentenceY = -1;
-      if (nextSentenceFirstTokenIdx !== -1) {
-        const nextTokenEl = tokenElementsRef.current[nextSentenceFirstTokenIdx];
-        const nextSentenceEl = sentenceElementsRef.current.get(tokens[nextSentenceFirstTokenIdx].sentenceIndex);
-        const nextTargetEl = nextTokenEl || nextSentenceEl;
-        if (nextTargetEl) {
-          nextSentenceY = getElementTargetY(nextTargetEl);
         }
       }
 
@@ -236,10 +260,9 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
         if (hasNextSentence) {
           return {
             confirmedY: nextSentenceY,
-            safeCeilingY: nextSentenceY, // 읽지 않은 다음 문장이 가이드라인 위로 절대 넘어가지 않도록 하드 상한선 고정
+            safeCeilingY: nextSentenceY,
           };
         }
-        // 마지막 문장 끝: 화면 밖 빈 공간으로 넘어가지 않고 현재 줄에 정지
         return {
           confirmedY: currentRowY,
           safeCeilingY: currentRowY,
@@ -251,13 +274,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       if (isAtRowEnd && hasNextRow) {
         return {
           confirmedY: nextRowY,
-          safeCeilingY: nextRowY, // 아직 읽지 않은 다음 줄이 가이드라인을 넘지 않도록 고정
+          safeCeilingY: nextRowY,
         };
       }
 
       // [핵심 3: 현재 줄 내부를 읽고 있는 동안]
-      // 현재 읽고 있는 줄이 가이드라인 안에 머무르면서 부드럽게 전진하되,
-      // 아직 읽지 않은 다음 줄/문장의 중앙(hardBoundaryY)은 절대로 넘지 않도록 엄격히 제한합니다.
       const hardBoundaryY = isLastRowOfSentence
         ? hasNextSentence
           ? nextSentenceY
@@ -269,75 +290,62 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       const availableSpan = Math.max(0, hardBoundaryY - currentRowY);
       const progressFraction = Math.min(0.85, (wordOrderInRow + 0.5) / Math.max(1, tokensInRow));
       const confirmedY = currentRowY + progressFraction * availableSpan * 0.72;
-      // 단어 사이를 부드럽게 이어주되, 절대로 다음 읽지 않은 줄/문장(hardBoundaryY)을 넘지 못함
       const safeCeilingY = Math.min(hardBoundaryY, confirmedY + Math.min(availableSpan * 0.25, lineHeightPx * 0.30));
 
       return { confirmedY, safeCeilingY };
     },
-    [tokens, getElementTargetY, lineHeightPx]
+    [tokens, lineHeightPx, rebuildLayoutCache]
   );
 
-  // Helper: find which token row / sentence is currently sitting at the reading guide line
+  // Helper: O(log N) binary search on pre-computed tokenYCacheRef (0 DOM reads!)
   const findTokenAtGuideLine = useCallback((): { sentenceIndex: number; tokenIndex: number } | null => {
-    const viewport = viewportRef.current;
-    if (!viewport || tokens.length === 0) return null;
+    if (tokens.length === 0) return null;
 
-    const guideY = viewport.clientHeight * (settings.guidePosition / 100);
-    const viewportRect = viewport.getBoundingClientRect();
+    if (!layoutCacheValidRef.current || tokenYCacheRef.current.length !== tokens.length) {
+      rebuildLayoutCache();
+    }
+    const yCache = tokenYCacheRef.current;
+    if (yCache.length !== tokens.length) return null;
 
-    // 긴 다중 줄 문장에서도 정확히 가이드라인에 걸린 줄의 첫 어절을 찾기 위해 토큰 단위 스캔 우선 적용
-    let closestTokenIdx = -1;
-    let minDistance = Infinity;
-
-    for (let i = 0; i < tokens.length; i++) {
-      const el = tokenElementsRef.current[i];
-      if (!el) continue;
-      const rect = el.getBoundingClientRect();
-      const centerY = rect.top + rect.height / 2 - viewportRect.top;
-      const dist = Math.abs(centerY - guideY);
-      // 같은 줄(y 차이가 10px 이내)이라면 줄의 앞쪽 어절을 유지
-      if (dist + 6 < minDistance) {
-        minDistance = dist;
-        closestTokenIdx = i;
+    const targetY = scrollYRef.current;
+    let lo = 0;
+    let hi = yCache.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (yCache[mid] < targetY) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
       }
     }
 
-    if (closestTokenIdx !== -1 && tokens[closestTokenIdx]) {
-      return {
-        sentenceIndex: tokens[closestTokenIdx].sentenceIndex,
-        tokenIndex: closestTokenIdx,
-      };
+    let bestIdx = lo;
+    if (lo > 0 && Math.abs(yCache[lo - 1] - targetY) < Math.abs(yCache[lo] - targetY)) {
+      bestIdx = lo - 1;
     }
 
-    // Fallback: sentenceElementsRef scan
-    let closestSentenceIdx = -1;
-    minDistance = Infinity;
-    sentenceElementsRef.current.forEach((el, sIdx) => {
-      const rect = el.getBoundingClientRect();
-      const centerY = rect.top + rect.height / 2 - viewportRect.top;
-      const dist = Math.abs(centerY - guideY);
-      if (dist < minDistance) {
-        minDistance = dist;
-        closestSentenceIdx = sIdx;
-      }
-    });
-
-    if (closestSentenceIdx !== -1) {
-      const matchingLine = lines.find((l) => l.sentenceIndex === closestSentenceIdx);
-      if (matchingLine && matchingLine.tokens.length > 0) {
-        return {
-          sentenceIndex: closestSentenceIdx,
-          tokenIndex: matchingLine.tokens[0].index,
-        };
-      }
+    // 같은 시각적 줄(y 차이 10px 이내)의 가장 앞쪽 어절로 정규화
+    const bestRowY = yCache[bestIdx];
+    while (bestIdx > 0 && Math.abs(yCache[bestIdx - 1] - bestRowY) <= 10) {
+      bestIdx--;
     }
-    return null;
-  }, [lines, tokens, settings.guidePosition]);
+
+    const tok = tokens[bestIdx];
+    if (!tok) return null;
+    return {
+      sentenceIndex: tok.sentenceIndex,
+      tokenIndex: bestIdx,
+    };
+  }, [tokens, rebuildLayoutCache]);
+
+  const findTokenAtGuideLineRef = useRef(findTokenAtGuideLine);
+  findTokenAtGuideLineRef.current = findTokenAtGuideLine;
 
   // 1-A. Handle explicit Reset (R key, Reset button, Start Prompter, Script change)
   useEffect(() => {
     const lh = lineHeightPxRef.current;
     scrollYRef.current = 0;
+    lastAppliedScrollYRef.current = 0;
     confirmedTargetYRef.current = 0;
     predictedTargetYRef.current = 0;
     maxSafeCeilingYRef.current = 0;
@@ -347,9 +355,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     lastMatchTimeRef.current = 0;
     lastReportedProgressRef.current = -1;
     lastSyncedSentenceRef.current = 0;
+    currentTokenIdxRef.current = 0;
     predictedSpeedRef.current = Math.max(28, lh * 0.40);
     isGlidingManualRef.current = false;
     shouldSyncGuideOnGlideEndRef.current = false;
+    layoutCacheValidRef.current = false;
     if (contentTrackRef.current) {
       contentTrackRef.current.style.transform = `translate3d(0, 0px, 0)`;
     }
@@ -357,15 +367,15 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     // 대본 맨 앞에 챕터 제목(# ...)이나 빈 줄이 있는 경우에도
     // 첫 번째로 읽어야 할 문장(token 0)이 가이드라인 정중앙에 위치하도록 초기 정렬
     const rafId = requestAnimationFrame(() => {
+      rebuildLayoutCache();
       if (isGlidingManualRef.current || currentTokenIdxRef.current !== 0) return;
       const bounds = computeTargetBoundsRef.current(0, false);
-      const viewport = viewportRef.current;
       const track = contentTrackRef.current;
-      if (!bounds || !viewport || !track) return;
+      if (!bounds || !track) return;
 
-      const maxScrollY = Math.max(0, track.scrollHeight - viewport.clientHeight);
-      const initialY = Math.max(0, Math.min(maxScrollY, bounds.confirmedY));
+      const initialY = Math.max(0, Math.min(maxScrollYRef.current, bounds.confirmedY));
       scrollYRef.current = initialY;
+      lastAppliedScrollYRef.current = initialY;
       confirmedTargetYRef.current = initialY;
       predictedTargetYRef.current = initialY;
       maxSafeCeilingYRef.current = initialY;
@@ -373,7 +383,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       track.style.transform = `translate3d(0, -${initialY.toFixed(2)}px, 0)`;
     });
     return () => cancelAnimationFrame(rafId);
-  }, [resetRevision]);
+  }, [resetRevision, rebuildLayoutCache]);
 
   const computeTargetBoundsRef = useRef(computeTargetBoundsForToken);
   computeTargetBoundsRef.current = computeTargetBoundsForToken;
@@ -382,13 +392,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   useEffect(() => {
     if (manualJumpRevision === 0) return;
 
-    const targetTokenIdx = currentTokenIdxRef.current;
+    currentTokenIdxRef.current = currentSpokenTokenIndex;
+    const targetTokenIdx = currentSpokenTokenIndex;
     const bounds = computeTargetBoundsRef.current(targetTokenIdx, false);
     if (bounds !== null) {
-      const viewport = viewportRef.current;
-      const track = contentTrackRef.current;
-      const maxScrollY = viewport && track ? Math.max(0, track.scrollHeight - viewport.clientHeight) : bounds.confirmedY;
-      const clampedY = Math.max(0, Math.min(maxScrollY, bounds.confirmedY));
+      const clampedY = Math.max(0, Math.min(maxScrollYRef.current, bounds.confirmedY));
 
       manualTargetYRef.current = clampedY;
       confirmedTargetYRef.current = clampedY;
@@ -402,18 +410,20 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     }
   }, [manualJumpRevision]);
 
-  // 1-C. Re-anchor scroll position when typography/layout settings or viewport size change mid-script
+  // 1-C. Rebuild layout cache & re-anchor scroll position when typography/layout settings or viewport size change
   useEffect(() => {
-    const reanchorToCurrentToken = () => {
-      if (isGlidingManualRef.current || currentTokenIdxRef.current <= 0) return;
-      const bounds = computeTargetBoundsForToken(currentTokenIdxRef.current, false);
-      const viewport = viewportRef.current;
-      const track = contentTrackRef.current;
-      if (!bounds || !viewport || !track) return;
+    const syncLayoutAndReanchor = () => {
+      layoutCacheValidRef.current = false;
+      rebuildLayoutCache();
 
-      const maxScrollY = Math.max(0, track.scrollHeight - viewport.clientHeight);
-      const clampedY = Math.max(0, Math.min(maxScrollY, bounds.confirmedY));
+      if (isGlidingManualRef.current || currentTokenIdxRef.current <= 0) return;
+      const bounds = computeTargetBoundsRef.current(currentTokenIdxRef.current, false);
+      const track = contentTrackRef.current;
+      if (!bounds || !track) return;
+
+      const clampedY = Math.max(0, Math.min(maxScrollYRef.current, bounds.confirmedY));
       scrollYRef.current = clampedY;
+      lastAppliedScrollYRef.current = clampedY;
       confirmedTargetYRef.current = clampedY;
       predictedTargetYRef.current = clampedY;
       maxSafeCeilingYRef.current = clampedY;
@@ -421,57 +431,77 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       track.style.transform = `translate3d(0, -${clampedY.toFixed(2)}px, 0)`;
     };
 
-    const rafId = requestAnimationFrame(reanchorToCurrentToken);
-    window.addEventListener('resize', reanchorToCurrentToken);
+    const rafId = requestAnimationFrame(syncLayoutAndReanchor);
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        layoutCacheValidRef.current = false;
+        rebuildLayoutCache();
+      });
+      if (viewportRef.current) resizeObserver.observe(viewportRef.current);
+      if (contentTrackRef.current) resizeObserver.observe(contentTrackRef.current);
+    }
+    window.addEventListener('resize', syncLayoutAndReanchor);
     return () => {
       cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', reanchorToCurrentToken);
+      if (resizeObserver) resizeObserver.disconnect();
+      window.removeEventListener('resize', syncLayoutAndReanchor);
     };
   }, [
+    tokens,
     settings.fontSize,
     settings.lineHeight,
     settings.marginHorizontal,
     settings.guidePosition,
-    computeTargetBoundsForToken,
-    lineHeightPx,
+    rebuildLayoutCache,
   ]);
 
-  // 2. When speech recognition matches spoken words: update speaker pace estimation & continuous target bounds (forward-only)
+  // 2. Imperative Speech Match Handler: React 리렌더링 0회 + DOM 레이아웃 조회 0회로 즉시 목표 위치/속도 갱신
   useEffect(() => {
-    if (!hasSpokenStarted || speechMatchCount === 0 || isGlidingManualRef.current) return;
+    if (!speechMatchHandlerRef) return;
 
-    const now = performance.now();
-    lastActiveVoiceTimeRef.current = now;
+    speechMatchHandlerRef.current = (matchedTokenIdx: number) => {
+      if (isGlidingManualRef.current) return;
 
-    const bounds = computeTargetBoundsForToken(currentSpokenTokenIndex, true);
-    if (!bounds) return;
+      const now = performance.now();
+      lastActiveVoiceTimeRef.current = now;
+      hasSpokenStartedRef.current = true;
+      currentTokenIdxRef.current = matchedTokenIdx;
 
-    // Forward-only update of confirmed target & safe ceiling
-    if (bounds.confirmedY > confirmedTargetYRef.current) {
-      const deltaY = bounds.confirmedY - lastConfirmedYRef.current;
-      const dtSec = lastMatchTimeRef.current > 0 ? (now - lastMatchTimeRef.current) / 1000 : 0;
+      const bounds = computeTargetBoundsRef.current(matchedTokenIdx, true);
+      if (!bounds) return;
 
-      // 화자의 실제 읽는 속도(px/sec)를 안정적인 저주파 지수이동평균(EMA, 85:15)으로 실시간 추정
-      // 순간적인 단어 인식 폭주나 일시정지에 의한 급가속/급감속을 원천 차단하고 차분한 순항 속도를 유지합니다.
-      if (dtSec >= 0.10 && dtSec <= 3.5 && deltaY > 1) {
-        const clampedDelta = Math.min(deltaY, lineHeightPx * 1.1);
-        const minNaturalSpeed = lineHeightPx * 0.28; // 최저 순항 하한 (~19px/s)
-        const maxNaturalSpeed = lineHeightPx * 0.65; // 최고 순항 상한 (~44px/s)
-        const instantSpeed = Math.min(maxNaturalSpeed, Math.max(minNaturalSpeed, clampedDelta / dtSec));
-        predictedSpeedRef.current = predictedSpeedRef.current * 0.85 + instantSpeed * 0.15;
+      const lh = lineHeightPxRef.current;
+
+      // Forward-only update of confirmed target & safe ceiling
+      if (bounds.confirmedY > confirmedTargetYRef.current) {
+        const deltaY = bounds.confirmedY - lastConfirmedYRef.current;
+        const dtSec = lastMatchTimeRef.current > 0 ? (now - lastMatchTimeRef.current) / 1000 : 0;
+
+        if (dtSec >= 0.10 && dtSec <= 3.5 && deltaY > 1) {
+          const clampedDelta = Math.min(deltaY, lh * 1.1);
+          const minNaturalSpeed = lh * 0.28;
+          const maxNaturalSpeed = lh * 0.65;
+          const instantSpeed = Math.min(maxNaturalSpeed, Math.max(minNaturalSpeed, clampedDelta / dtSec));
+          predictedSpeedRef.current = predictedSpeedRef.current * 0.85 + instantSpeed * 0.15;
+        }
+
+        confirmedTargetYRef.current = bounds.confirmedY;
+        lastConfirmedYRef.current = bounds.confirmedY;
+        lastMatchTimeRef.current = now;
       }
 
-      confirmedTargetYRef.current = bounds.confirmedY;
-      lastConfirmedYRef.current = bounds.confirmedY;
-      lastMatchTimeRef.current = now;
-    }
+      if (bounds.safeCeilingY > maxSafeCeilingYRef.current) {
+        maxSafeCeilingYRef.current = bounds.safeCeilingY;
+      }
+    };
 
-    if (bounds.safeCeilingY > maxSafeCeilingYRef.current) {
-      maxSafeCeilingYRef.current = bounds.safeCeilingY;
-    }
-  }, [speechMatchCount, currentSpokenTokenIndex, hasSpokenStarted, computeTargetBoundsForToken, lineHeightPx]);
+    return () => {
+      speechMatchHandlerRef.current = null;
+    };
+  }, [speechMatchHandlerRef]);
 
-  // 3. Broadcast Studio Ultra-Fluid Continuous Conveyor Scroll Engine (60/120fps GPU translate3d)
+  // 3. Broadcast Studio Ultra-Fluid Continuous Conveyor Scroll Engine (60/120fps GPU translate3d, 0 DOM reads/frame)
   useEffect(() => {
     let lastTime = performance.now();
     let frameCount = 0;
@@ -481,11 +511,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       lastTime = now;
       frameCount++;
 
-      const viewport = viewportRef.current;
       const track = contentTrackRef.current;
 
-      if (viewport && track) {
-        const maxScrollY = Math.max(0, track.scrollHeight - viewport.clientHeight);
+      if (track) {
+        const maxScrollY = maxScrollYRef.current;
+        const lh = lineHeightPxRef.current;
 
         if (isGlidingManualRef.current) {
           // Smooth studio camera glide when user presses ← (한 문장 위로), clicks a starting sentence, or uses mouse wheel / PageUp / PageDown
@@ -510,25 +540,26 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             if (maxScrollY > 0) {
               const pct = Math.min(100, Math.max(0, (scrollYRef.current / maxScrollY) * 100));
               lastReportedProgressRef.current = pct;
-              onUpdateProgress(pct);
+              onUpdateProgressRef.current(pct);
             }
 
             // 마우스 휠 / PageUp / PageDown 등 자유 수동 스크롤 완료 시에만 가이드라인 위치의 어절과 동기화
             if (shouldSyncGuideOnGlideEndRef.current) {
               shouldSyncGuideOnGlideEndRef.current = false;
-              const guideHit = findTokenAtGuideLine();
+              const guideHit = findTokenAtGuideLineRef.current();
               if (guideHit) {
                 lastSyncedSentenceRef.current = guideHit.sentenceIndex;
-                if (onSyncGuideTokenIndex) {
-                  onSyncGuideTokenIndex(guideHit.tokenIndex, true);
+                currentTokenIdxRef.current = guideHit.tokenIndex;
+                if (onSyncGuideTokenIndexRef.current) {
+                  onSyncGuideTokenIndexRef.current(guideHit.tokenIndex, true);
                 }
               }
             }
           }
-        } else if (isPlaying) {
-          if (!settings.voiceTracking) {
+        } else if (isPlayingRef.current) {
+          if (!voiceTrackingRef.current) {
             // [수동 연속 스크롤 모드 (음성 동조 OFF 시)]: 설정된 속도로 일정하게 상승
-            const desiredVelocity = settings.scrollSpeed * 2.0;
+            const desiredVelocity = scrollSpeedRef.current * 2.0;
             const inertiaFactor = Math.min(1, dt * 3.5);
             velocityRef.current = Math.max(
               0,
@@ -538,17 +569,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
               0,
               Math.min(maxScrollY, scrollYRef.current + velocityRef.current * dt)
             );
-            // 수동 모드 도중 음성 동조 ON으로 전환해도 자연스럽게 이어지도록 목표 위치 동기화
             confirmedTargetYRef.current = scrollYRef.current;
             predictedTargetYRef.current = scrollYRef.current;
             maxSafeCeilingYRef.current = scrollYRef.current;
             lastConfirmedYRef.current = scrollYRef.current;
           } else {
             // [방송 스튜디오급 저크 프리(Jerk-Free) 엄격 상한선 스크롤 엔진]:
-            // - 읽어야 할 문장을 부드럽게 가이드라인 중앙으로 이동시키되,
-            //   아직 읽지 않은 다음 문장(maxSafeCeilingY)은 물리 감속 곡선(√(2·a·d))으로 완벽히 잠가
-            //   절대로 가이드라인 위로 넘어가지 않도록 보장합니다.
-            if (!hasSpokenStarted) {
+            if (!hasSpokenStartedRef.current) {
               velocityRef.current = 0;
             } else {
               const timeSinceVoice = Math.min(
@@ -556,51 +583,41 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                 now - globalAudioState.lastVoiceTime
               );
               const isSpeakerActivelyReading =
-                timeSinceVoice < 2200 || audioVolumeRef.current > 4 || globalAudioState.volume > 4;
+                timeSinceVoice < 2200 || globalAudioState.volume > 4;
 
-              // 1. 현재 발화 목표 및 미발화 하드 상한선까지의 남은 거리 계산
               const gapToConfirmed = confirmedTargetYRef.current - scrollYRef.current;
               const headroomToCeiling = Math.max(0, maxSafeCeilingYRef.current - scrollYRef.current);
 
-              const maxAccel = lineHeightPx * 0.70;
-              const maxDecel = lineHeightPx * 0.85;
-              const maxSafeVelocity = lineHeightPx * 0.75;
+              const maxAccel = lh * 0.70;
+              const maxDecel = lh * 0.85;
+              const maxSafeVelocity = lh * 0.75;
 
               let desiredVelocity = 0;
 
               if (headroomToCeiling > 0.4) {
-                // 물리 감속 곡선: 남은 거리(headroomToCeiling)에서 maxDecel로 부드럽게 0에 안착하는 최대 속도 (v = √(2ad))
                 const brakingLimitVelocity = Math.sqrt(2 * maxDecel * headroomToCeiling);
 
                 if (gapToConfirmed > 0.5) {
-                  // 읽어야 할 목표 위치(confirmedTargetY)가 아직 아래에 있는 경우:
-                  // 화자 낭독 속도에 맞춘 부드러운 추종으로 가이드라인 중앙까지 이동
                   const followSpeed = predictedSpeedRef.current * 0.75 + gapToConfirmed * 1.15;
                   desiredVelocity = Math.min(maxSafeVelocity, followSpeed, brakingLimitVelocity);
                 } else if (isSpeakerActivelyReading) {
-                  // 현재 확인된 위치에 도달했지만 아직 줄 내부를 계속 읽는 중:
-                  // 미발화 상한선(hardBoundaryY)까지만 아주 잔잔하게 유영하며, 상한선 도달 시 부드럽게 정지
                   const gentleCruise = predictedSpeedRef.current * 0.45;
                   desiredVelocity = Math.min(maxSafeVelocity, gentleCruise, brakingLimitVelocity);
                 } else {
                   desiredVelocity = 0;
                 }
               } else {
-                // 아직 읽지 않은 다음 문장이 이미 가이드라인 중앙에 정확히 위치함 -> 완전 정지하여 발화 대기
                 desiredVelocity = 0;
               }
 
-              // 2. 물리적 가속도/감속도 상한선 (Jerk-Free Acceleration Limiter)
               if (desiredVelocity > velocityRef.current) {
                 velocityRef.current = Math.min(desiredVelocity, velocityRef.current + maxAccel * dt);
               } else {
-                // 상한선 근접 시 오버슈트를 0px로 막기 위해 brakingLimit 이하로 즉시 안전 감속
                 const hardCap = headroomToCeiling > 0.4 ? Math.sqrt(2 * maxDecel * headroomToCeiling) : 0;
                 const steppedDown = Math.max(desiredVelocity, velocityRef.current - maxDecel * dt);
                 velocityRef.current = Math.min(steppedDown, Math.max(desiredVelocity, hardCap));
               }
 
-              // 3. 스크롤 위치 적용 (maxSafeCeilingY 절대 초과 불가)
               if (velocityRef.current > 0.05 && headroomToCeiling > 0.3) {
                 const nextY = Math.min(
                   maxSafeCeilingYRef.current,
@@ -625,26 +642,29 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
           }
         }
 
-        // Apply GPU-accelerated sub-pixel transform
-        track.style.transform = `translate3d(0, -${scrollYRef.current.toFixed(2)}px, 0)`;
+        // 실제 위치 변화가 있을 때만 GPU transform 스타일 갱신 (불필요한 스타일 재적용 제거)
+        if (Math.abs(scrollYRef.current - lastAppliedScrollYRef.current) >= 0.05) {
+          lastAppliedScrollYRef.current = scrollYRef.current;
+          track.style.transform = `translate3d(0, -${scrollYRef.current.toFixed(2)}px, 0)`;
+        }
 
-        // Periodically update progress bar & manual scroll sentence index
-        if (frameCount % 16 === 0) {
+        // Periodically update progress bar & manual scroll sentence index (0 DOM reads!)
+        if (frameCount % 20 === 0) {
           if (maxScrollY > 0) {
             const pct = Math.min(100, Math.max(0, (scrollYRef.current / maxScrollY) * 100));
-            if (Math.abs(pct - lastReportedProgressRef.current) >= 0.4) {
+            if (Math.abs(pct - lastReportedProgressRef.current) >= 0.5) {
               lastReportedProgressRef.current = pct;
-              onUpdateProgress(pct);
+              onUpdateProgressRef.current(pct);
             }
           }
 
-          // 수동 스크롤 모드(음성 동조 OFF)일 때만 스크롤 위치로 현재 문장 인덱스 동기화
-          if (!settings.voiceTracking) {
-            const guideHit = findTokenAtGuideLine();
+          if (!voiceTrackingRef.current) {
+            const guideHit = findTokenAtGuideLineRef.current();
             if (guideHit && guideHit.sentenceIndex !== lastSyncedSentenceRef.current) {
               lastSyncedSentenceRef.current = guideHit.sentenceIndex;
-              if (onSyncGuideTokenIndex) {
-                onSyncGuideTokenIndex(guideHit.tokenIndex);
+              currentTokenIdxRef.current = guideHit.tokenIndex;
+              if (onSyncGuideTokenIndexRef.current) {
+                onSyncGuideTokenIndexRef.current(guideHit.tokenIndex);
               }
             }
           }
@@ -658,26 +678,15 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
     };
-  }, [
-    isPlaying,
-    hasSpokenStarted,
-    settings.voiceTracking,
-    settings.scrollSpeed,
-    lineHeightPx,
-    onUpdateProgress,
-    findTokenAtGuideLine,
-    onSyncGuideTokenIndex,
-    computeTargetBoundsForToken,
-  ]);
+  }, []);
 
   // 4. Mouse Wheel and PageUp/PageDown handler: allows manual scrolling anywhere on the screen
   const performManualScrollDelta = useCallback(
     (deltaPixels: number) => {
-      const viewport = viewportRef.current;
-      const track = contentTrackRef.current;
-      if (!viewport || !track) return;
-
-      const maxScrollY = Math.max(0, track.scrollHeight - viewport.clientHeight);
+      if (!layoutCacheValidRef.current) {
+        rebuildLayoutCache();
+      }
+      const maxScrollY = maxScrollYRef.current;
       const currentManualBase = isGlidingManualRef.current ? manualTargetYRef.current : scrollYRef.current;
       const nextY = Math.max(0, Math.min(maxScrollY, currentManualBase + deltaPixels));
 
@@ -696,15 +705,16 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       }
       manualSyncTimerRef.current = setTimeout(() => {
         if (!isGlidingManualRef.current) {
-          const guideHit = findTokenAtGuideLine();
-          if (guideHit && onSyncGuideTokenIndex) {
+          const guideHit = findTokenAtGuideLineRef.current();
+          if (guideHit && onSyncGuideTokenIndexRef.current) {
             lastSyncedSentenceRef.current = guideHit.sentenceIndex;
-            onSyncGuideTokenIndex(guideHit.tokenIndex, true);
+            currentTokenIdxRef.current = guideHit.tokenIndex;
+            onSyncGuideTokenIndexRef.current(guideHit.tokenIndex, true);
           }
         }
       }, 220);
     },
-    [findTokenAtGuideLine, onSyncGuideTokenIndex, lineHeightPx]
+    [rebuildLayoutCache]
   );
 
   // Global window wheel event listener to ensure mouse wheel works anywhere on screen
@@ -1082,7 +1092,6 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 export const PrompterScreen = React.memo(PrompterScreenComponent, (prev, next) => {
   return (
     prev.currentSpokenTokenIndex === next.currentSpokenTokenIndex &&
-    prev.speechMatchCount === next.speechMatchCount &&
     prev.manualJumpRevision === next.manualJumpRevision &&
     prev.resetRevision === next.resetRevision &&
     prev.isSettingsOpen === next.isSettingsOpen &&
@@ -1092,6 +1101,7 @@ export const PrompterScreen = React.memo(PrompterScreenComponent, (prev, next) =
     prev.lines === next.lines &&
     prev.tokens === next.tokens &&
     prev.chapters === next.chapters &&
+    prev.speechMatchHandlerRef === next.speechMatchHandlerRef &&
     prev.onUpdateProgress === next.onUpdateProgress &&
     prev.onSelectTokenIndex === next.onSelectTokenIndex &&
     prev.onSyncGuideTokenIndex === next.onSyncGuideTokenIndex &&

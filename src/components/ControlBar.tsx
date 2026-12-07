@@ -19,6 +19,43 @@ import {
   SkipForward,
 } from 'lucide-react';
 import { PrompterSettings } from '../types';
+import { globalAudioState } from '../utils/speechRecognition';
+
+/**
+ * 격리된 경량 마이크 볼륨 LED 컴포넌트:
+ * App 전체를 리렌더링하지 않고 5개 LED 바만 독립적으로 갱신하여 스크롤 버벅임을 원천 차단합니다.
+ */
+const MicVolumeMeter: React.FC<{ active: boolean }> = React.memo(({ active }) => {
+  const [vol, setVol] = useState(0);
+
+  useEffect(() => {
+    if (!active) {
+      setVol(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      const current = globalAudioState.volume;
+      setVol((prev) => (prev === current ? prev : current));
+    }, 120);
+    return () => clearInterval(timer);
+  }, [active]);
+
+  return (
+    <div className="flex items-center gap-0.5 ml-1 h-3" title={`마이크 입력 볼륨: ${vol}%`}>
+      {[12, 26, 45, 65, 85].map((threshold, idx) => (
+        <div
+          key={idx}
+          className={`w-1 rounded-sm transition-colors duration-75 ${
+            vol >= threshold
+              ? 'bg-emerald-400 shadow-[0_0_4px_rgba(52,211,153,0.8)]'
+              : 'bg-gray-700'
+          }`}
+          style={{ height: `${(idx + 1) * 2.5 + 4}px` }}
+        />
+      ))}
+    </div>
+  );
+});
 
 interface ControlBarProps {
   isPlaying: boolean;
@@ -33,7 +70,6 @@ interface ControlBarProps {
   progressPercent: number;
   isListening: boolean;
   onToggleVoiceTracking: () => void;
-  audioVolume?: number;
   speechError?: string | null;
   onRetryMic?: () => void;
   onRewindLine?: () => void;
@@ -41,7 +77,7 @@ interface ControlBarProps {
   hasSpokenStarted?: boolean;
 }
 
-export const ControlBar: React.FC<ControlBarProps> = ({
+const ControlBarComponent: React.FC<ControlBarProps> = ({
   isPlaying,
   isSettingsOpen = false,
   onTogglePlay,
@@ -54,7 +90,6 @@ export const ControlBar: React.FC<ControlBarProps> = ({
   progressPercent,
   isListening,
   onToggleVoiceTracking,
-  audioVolume = 0,
   speechError = null,
   onRetryMic,
   onRewindLine,
@@ -193,20 +228,8 @@ export const ControlBar: React.FC<ControlBarProps> = ({
                         : '마이크 대기'}
                     </span>
 
-                    {/* 실시간 마이크 볼륨 레벨 바 (5개 LED) */}
-                    <div className="flex items-center gap-0.5 ml-1 h-3" title={`마이크 입력 볼륨: ${audioVolume}%`}>
-                      {[12, 26, 45, 65, 85].map((threshold, idx) => (
-                        <div
-                          key={idx}
-                          className={`w-1 rounded-sm transition-all duration-75 ${
-                            audioVolume >= threshold
-                              ? 'bg-emerald-400 shadow-[0_0_4px_rgba(52,211,153,0.8)]'
-                              : 'bg-gray-700'
-                          }`}
-                          style={{ height: `${(idx + 1) * 2.5 + 4}px` }}
-                        />
-                      ))}
-                    </div>
+                    {/* 실시간 마이크 볼륨 레벨 바 (격리된 경량 5개 LED) */}
+                    <MicVolumeMeter active={isListening && settings.voiceTracking} />
                   </div>
                 </div>
               ) : (
@@ -400,3 +423,5 @@ export const ControlBar: React.FC<ControlBarProps> = ({
     </>
   );
 };
+
+export const ControlBar = React.memo(ControlBarComponent);
