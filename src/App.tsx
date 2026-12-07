@@ -640,6 +640,7 @@ export function App() {
               `백업 병합 완료! (${res.addedCount}개 추가, ${res.updatedCount}개 업데이트 / 전체 ${res.totalCount}개)`
             );
           }}
+          onNotifySuccess={(msg) => showToast(msg, 'success')}
           onNotifyError={(msg) => showToast(msg, 'error')}
           onStartPrompter={handleStartPrompter}
           settings={settings}

@@ -1,6 +1,11 @@
 import React, { useRef, useState, useMemo } from 'react';
 import { Script, PrompterSettings, CloudSyncConfig, PrompterBackupPayload } from '../types';
-import { FONT_COLOR_PRESETS, FONT_COLOR_MAP, tokenizeScript } from '../utils/speechRecognition';
+import {
+  FONT_COLOR_PRESETS,
+  FONT_COLOR_MAP,
+  tokenizeScript,
+  unifySpeakerColorsInScript,
+} from '../utils/speechRecognition';
 import { parseBackupJson } from '../utils/cloudSync';
 import { CloudModalTab } from './CloudSyncModal';
 import {
@@ -22,6 +27,7 @@ import {
   Search,
   Link2,
   RefreshCw,
+  Users,
 } from 'lucide-react';
 
 interface EditorViewProps {
@@ -33,6 +39,7 @@ interface EditorViewProps {
   onDeleteScript: (id: string) => void;
   onImportScripts: (scripts: Script[]) => void;
   onImportBackupPayload: (payload: PrompterBackupPayload) => void;
+  onNotifySuccess?: (message: string) => void;
   onNotifyError: (message: string) => void;
   onStartPrompter: () => void;
   settings: PrompterSettings;
@@ -51,6 +58,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   onDeleteScript,
   onImportScripts,
   onImportBackupPayload,
+  onNotifySuccess,
   onNotifyError,
   onStartPrompter,
   settings,
@@ -176,6 +184,55 @@ export const EditorView: React.FC<EditorViewProps> = ({
       textarea.focus();
       textarea.setSelectionRange(newCursorPos, newCursorPos);
     });
+  };
+
+  // 대본 전체에서 같은 발표자의 색상을 하나로 자동 통일
+  const handleUnifyAllSpeakerColors = () => {
+    if (!activeScript) return;
+    if (parsedPreview.speakers.length === 0) {
+      onNotifyError(
+        '대본에서 발표자 표시를 찾지 못했습니다. "[진행자] 대사" 또는 "진행자: 대사" 형식으로 입력해 주세요.'
+      );
+      return;
+    }
+    const unified = unifySpeakerColorsInScript(activeScript.content);
+    onUpdateScript(activeScript.id, { content: unified });
+    if (onNotifySuccess) {
+      onNotifySuccess(
+        `발표자 ${parsedPreview.speakers.length}명(${parsedPreview.speakers
+          .map((s) => s.label)
+          .join(', ')})의 색상을 동일하게 통일했습니다!`
+      );
+    }
+  };
+
+  // 특정 발표자의 색상을 다음 프리셋 색상으로 변경하고 대본 전체의 해당 발표자 대사에 일괄 반영
+  // (다른 발표자가 이미 사용 중인 색상은 자동으로 건너뛰어 발표자 간 색상 충돌 방지)
+  const handleCycleSpeakerColor = (speakerKey: string, speakerLabel: string, currentTag: string) => {
+    if (!activeScript) return;
+    const currentIdx = FONT_COLOR_PRESETS.findIndex((p) => p.tag === currentTag);
+    const usedByOthers = new Set(
+      parsedPreview.speakers
+        .filter((s) => s.key !== speakerKey)
+        .map((s) => s.colorTag)
+    );
+
+    let nextPreset = FONT_COLOR_PRESETS[(currentIdx + 1) % FONT_COLOR_PRESETS.length];
+    for (let offset = 1; offset <= FONT_COLOR_PRESETS.length; offset++) {
+      const candidate = FONT_COLOR_PRESETS[(currentIdx + offset) % FONT_COLOR_PRESETS.length];
+      if (!usedByOthers.has(candidate.tag)) {
+        nextPreset = candidate;
+        break;
+      }
+    }
+
+    const unified = unifySpeakerColorsInScript(activeScript.content, {
+      [speakerKey]: nextPreset.tag,
+    });
+    onUpdateScript(activeScript.id, { content: unified });
+    if (onNotifySuccess) {
+      onNotifySuccess(`'${speakerLabel}' 발표자의 모든 대사를 '${nextPreset.tag}' 색상으로 통일했습니다.`);
+    }
   };
 
   // Process single or multiple uploaded/dropped files (.txt, .md, or .json backup)
@@ -523,55 +580,100 @@ export const EditorView: React.FC<EditorViewProps> = ({
         {/* Script Content Editor */}
         <div className="flex-1 flex flex-col p-6 overflow-hidden">
           {/* 토크형 촬영 출연자별 폰트 색상 지정 툴바 */}
-          <div className="mb-3 p-3 bg-[#14151c] border border-gray-800 rounded-xl flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-gray-300 mr-2">
-                <Palette className="w-4 h-4 text-amber-400" />
-                <span>폰트 색상 (줄에 커서 또는 단어 드래그 후 클릭):</span>
+          <div className="mb-3 p-3 bg-[#14151c] border border-gray-800 rounded-xl space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-gray-300 mr-2">
+                  <Palette className="w-4 h-4 text-amber-400" />
+                  <span>폰트 색상 (줄에 커서 또는 단어 드래그 후 클릭):</span>
+                </div>
+
+                {FONT_COLOR_PRESETS.map((preset) => (
+                  <button
+                    key={preset.tag}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()} // 드래그 선택 영역이 풀리지 않도록 보호
+                    onClick={() => handleApplyColor(preset.tag)}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gray-900/90 hover:bg-gray-800 border ${preset.borderClass} text-xs font-medium ${preset.textClass} transition-all active:scale-95 shadow-sm`}
+                    title={`선택한 줄 또는 단어에 '${preset.label}' 색상을 적용합니다`}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full flex-shrink-0"
+                      style={{ backgroundColor: preset.hex }}
+                    />
+                    <span>{preset.label}</span>
+                  </button>
+                ))}
+
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleApplyColor(null)}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gray-800/80 hover:bg-gray-700 border border-gray-700 text-xs text-gray-300 hover:text-white transition-all"
+                  title="선택한 줄의 색상을 기본색(흰색)으로 되돌립니다"
+                >
+                  <Eraser className="w-3.5 h-3.5" />
+                  <span>기본색(해제)</span>
+                </button>
               </div>
 
-              {FONT_COLOR_PRESETS.map((preset) => (
+              <div className="flex items-center gap-2">
                 <button
-                  key={preset.tag}
                   type="button"
-                  onMouseDown={(e) => e.preventDefault()} // 드래그 선택 영역이 풀리지 않도록 보호
-                  onClick={() => handleApplyColor(preset.tag)}
-                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gray-900/90 hover:bg-gray-800 border ${preset.borderClass} text-xs font-medium ${preset.textClass} transition-all active:scale-95 shadow-sm`}
-                  title={`선택한 줄 또는 단어에 '${preset.label}' 색상을 적용합니다`}
+                  onClick={handleUnifyAllSpeakerColors}
+                  className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/50 text-amber-200 text-xs font-semibold transition-all whitespace-nowrap"
+                  title="대본 전체에서 같은 발표자([진행자], 진행자: 등)의 모든 대사를 같은 색상 태그로 자동 통일합니다"
                 >
-                  <span
-                    className="w-2.5 h-2.5 rounded-full flex-shrink-0"
-                    style={{ backgroundColor: preset.hex }}
-                  />
-                  <span>{preset.label}</span>
+                  <Users className="w-3.5 h-3.5 text-amber-400" />
+                  <span>발표자 색상 자동 통일</span>
                 </button>
-              ))}
 
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleApplyColor(null)}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gray-800/80 hover:bg-gray-700 border border-gray-700 text-xs text-gray-300 hover:text-white transition-all"
-                title="선택한 줄의 색상을 기본색(흰색)으로 되돌립니다"
-              >
-                <Eraser className="w-3.5 h-3.5" />
-                <span>기본색(해제)</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setShowColorPreview((prev) => !prev)}
+                  className={`flex items-center gap-1.5 px-3 py-1 rounded-lg border text-xs font-semibold transition-all whitespace-nowrap ${
+                    showColorPreview
+                      ? 'bg-blue-600/30 border-blue-500 text-blue-300'
+                      : 'bg-gray-800/70 border-gray-700 text-gray-400 hover:text-white'
+                  }`}
+                  title="우측 컬러 미리보기 창을 켜거나 끕니다"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>{showColorPreview ? '미리보기 켜짐' : '미리보기 열기'}</span>
+                </button>
+              </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowColorPreview((prev) => !prev)}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg border text-xs font-semibold transition-all ${
-                showColorPreview
-                  ? 'bg-blue-600/30 border-blue-500 text-blue-300'
-                  : 'bg-gray-800/70 border-gray-700 text-gray-400 hover:text-white'
-              }`}
-              title="우측 컬러 미리보기 창을 켜거나 끕니다"
-            >
-              <Eye className="w-3.5 h-3.5" />
-              <span>{showColorPreview ? '미리보기 켜짐' : '미리보기 열기'}</span>
-            </button>
+            {/* 자동 감지된 발표자별 통일 색상 바 (발표자 칩 클릭 시 해당 발표자 전체 색상 즉시 변경) */}
+            {parsedPreview.speakers.length > 0 && (
+              <div className="pt-2 border-t border-gray-800/80 flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-semibold text-gray-400 flex items-center gap-1">
+                  <Users className="w-3.5 h-3.5 text-blue-400" />
+                  <span>감지된 발표자 ({parsedPreview.speakers.length}명 · 클릭해 색상 변경):</span>
+                </span>
+                {parsedPreview.speakers.map((sp) => (
+                  <button
+                    key={sp.key}
+                    type="button"
+                    onClick={() => handleCycleSpeakerColor(sp.key, sp.label, sp.colorTag)}
+                    className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold transition-all hover:brightness-125 active:scale-95"
+                    style={{
+                      color: sp.colorHex,
+                      borderColor: `${sp.colorHex}66`,
+                      backgroundColor: `${sp.colorHex}18`,
+                    }}
+                    title={`클릭하면 대본 전체에서 '${sp.label}' 발표자의 모든 대사 색상을 변경합니다`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full flex-shrink-0"
+                      style={{ backgroundColor: sp.colorHex }}
+                    />
+                    <span>{sp.label}</span>
+                    <span className="text-[10px] opacity-75">({sp.lineCount})</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* 에디터 영역 + 실시간 프롬프터 컬러 미리보기 (단어별/줄별 모든 색상 100% 반영) */}

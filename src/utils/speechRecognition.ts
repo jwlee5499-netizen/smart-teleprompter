@@ -250,15 +250,294 @@ export function extractWordsPreservingParentheses(str: string): string[] {
   return words;
 }
 
+export interface SpeakerColorAssignment {
+  key: string;
+  label: string;
+  colorHex: string;
+  colorTag: string;
+  lineCount: number;
+}
+
+const NON_SPEAKER_COLON_WORDS = new Set([
+  '참고', '주의', '예시', '예', '시간', '장소', '일시', '날짜', '제목', '주제',
+  '내용', '목차', '요약', '결론', '배경', '포인트', '핵심', '팁', 'tip', 'note',
+  'http', 'https', 'url', 'link', '링크', '출처', '자료',
+]);
+
+export function normalizeSpeakerKey(label: string): string {
+  return label.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function getTagForHex(hex: string): string {
+  const found = FONT_COLOR_PRESETS.find((p) => p.hex.toLowerCase() === hex.toLowerCase());
+  return found ? found.tag : '노랑';
+}
+
+function extractLeadingLineColor(line: string): {
+  colorHex?: string;
+  colorTag?: string;
+  rest: string;
+  hasClosingTag: boolean;
+} {
+  const trimmed = line.trim();
+  const hasClosingTag = /\{\/[^}]*\}/.test(trimmed);
+  const lineColorMatch = trimmed.match(/^\{([^/}]+)\}(\s*)/);
+
+  if (lineColorMatch) {
+    const tagKey = lineColorMatch[1].trim().toLowerCase();
+    const mappedHex = FONT_COLOR_MAP[tagKey];
+    if (mappedHex) {
+      const restAfterTag = trimmed.slice(lineColorMatch[0].length);
+      const firstCloseIdx = restAfterTag.search(/\{\/[^}]*\}/);
+      const nextOpenIdx = restAfterTag.search(/\{([^/}]+)\}/);
+      const hasLeadingSpace = lineColorMatch[2].length > 0;
+      const isLineLevelWithInnerInline =
+        hasLeadingSpace &&
+        firstCloseIdx !== -1 &&
+        nextOpenIdx !== -1 &&
+        nextOpenIdx < firstCloseIdx;
+
+      if (!hasClosingTag || isLineLevelWithInnerInline) {
+        return {
+          colorHex: mappedHex,
+          colorTag: getTagForHex(mappedHex),
+          rest: restAfterTag.trim(),
+          hasClosingTag,
+        };
+      }
+    }
+  }
+
+  return { rest: trimmed, hasClosingTag };
+}
+
+function parseSpeakerPrefix(workingLine: string): {
+  speakerLabel: string;
+  inlineColorHex?: string;
+  inlineColorTag?: string;
+  restText: string;
+  isStandaloneSpeakerHeader?: boolean;
+} | null {
+  // 1) 대괄호 화자 형식: [진행자] 안녕하세요... 또는 {노랑}[진행자]{/} 안녕하세요...
+  const bracketMatch = workingLine.match(/^(?:\{([^/}]+)\}\s*)?\[([^\]]+)\](?:\{\/[^}]*\})?\s+(.+)$/);
+  if (bracketMatch) {
+    let inlineColorHex: string | undefined;
+    let inlineColorTag: string | undefined;
+    if (bracketMatch[1]) {
+      const cKey = bracketMatch[1].trim().toLowerCase();
+      if (FONT_COLOR_MAP[cKey]) {
+        inlineColorHex = FONT_COLOR_MAP[cKey];
+        inlineColorTag = getTagForHex(inlineColorHex);
+      }
+    }
+    const label = bracketMatch[2].trim();
+    if (label) {
+      return {
+        speakerLabel: label,
+        inlineColorHex,
+        inlineColorTag,
+        restText: bracketMatch[3].trim(),
+      };
+    }
+  }
+
+  // 2) 콜론 화자 형식: "진행자: 안녕하세요...", "김철수 교수 : 반갑습니다", "MC: ..."
+  const colonMatch = workingLine.match(
+    /^(?:\{([^/}]+)\}\s*)?([가-힣a-zA-Z0-9][가-힣a-zA-Z0-9_\s·-]{0,11})\s*[:：]\s*(.*)$/
+  );
+  if (colonMatch) {
+    const rawCandidate = colonMatch[2].trim();
+    const rest = colonMatch[3].trim();
+    const lowerCandidate = rawCandidate.toLowerCase();
+    const spaceCount = (rawCandidate.match(/\s+/g) || []).length;
+
+    const isInvalidName =
+      !rawCandidate ||
+      /^\d+$/.test(rawCandidate) ||
+      spaceCount > 1 ||
+      NON_SPEAKER_COLON_WORDS.has(lowerCandidate) ||
+      /^\/\//.test(rest); // URL (http://...) 차단
+
+    if (!isInvalidName) {
+      let inlineColorHex: string | undefined;
+      let inlineColorTag: string | undefined;
+      if (colonMatch[1]) {
+        const cKey = colonMatch[1].trim().toLowerCase();
+        if (FONT_COLOR_MAP[cKey]) {
+          inlineColorHex = FONT_COLOR_MAP[cKey];
+          inlineColorTag = getTagForHex(inlineColorHex);
+        }
+      }
+
+      if (rest.length > 0) {
+        return {
+          speakerLabel: rawCandidate,
+          inlineColorHex,
+          inlineColorTag,
+          restText: rest,
+        };
+      }
+      // 단독 "진행자:" 헤더 줄 (다음 줄에 대사가 이어지는 형식)
+      return {
+        speakerLabel: rawCandidate,
+        inlineColorHex,
+        inlineColorTag,
+        restText: '',
+        isStandaloneSpeakerHeader: true,
+      };
+    }
+  }
+
+  return null;
+}
+
 /**
- * 대본 텍스트를 문장(Sentence) 단위의 라인 구조, 단어 토큰, 챕터 태그, 폰트 색상으로 파싱
+ * 대본 전체를 분석하여 발표자(화자) 목록과 각 발표자별 통일 색상을 결정합니다.
+ * - 같은 발표자는 대본 어디에 등장하든 항상 동일한 색상을 배정받습니다.
+ * - 이미 특정 발표자에 지정된 색상이 있으면 그 색상을 우선 유지합니다.
+ */
+export function detectSpeakersAndColors(text: string): SpeakerColorAssignment[] {
+  const rawLines = text.split('\n');
+  const order: string[] = [];
+  const labelMap = new Map<string, string>();
+  const explicitColorMap = new Map<string, { hex: string; tag: string }>();
+  const countMap = new Map<string, number>();
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    const { colorHex, colorTag, rest } = extractLeadingLineColor(trimmed);
+    if (!rest) continue;
+
+    // 챕터 제목(# ...) 제외
+    const cleanCheck = rest.replace(/\{([^/}]+)\}/g, '').replace(/\{\/[^}]*\}/g, '').trim();
+    if (/^#{1,3}\s+/.test(cleanCheck) || /^\[([^\]]+)\]$/.test(cleanCheck)) continue;
+
+    const parsed = parseSpeakerPrefix(rest);
+    if (!parsed) continue;
+
+    const key = normalizeSpeakerKey(parsed.speakerLabel);
+    if (!labelMap.has(key)) {
+      order.push(key);
+      labelMap.set(key, parsed.speakerLabel);
+      countMap.set(key, 0);
+    }
+    countMap.set(key, (countMap.get(key) || 0) + 1);
+
+    const detectedHex = parsed.inlineColorHex || colorHex;
+    const detectedTag = parsed.inlineColorTag || colorTag;
+    if (detectedHex && detectedTag && !explicitColorMap.has(key)) {
+      explicitColorMap.set(key, { hex: detectedHex, tag: detectedTag });
+    }
+  }
+
+  const usedHexes = new Set<string>(
+    Array.from(explicitColorMap.values()).map((c) => c.hex.toLowerCase())
+  );
+
+  let nextPresetIdx = 0;
+  const pickNextPreset = (): { hex: string; tag: string } => {
+    // 아직 다른 발표자가 사용하지 않은 프리셋 색상 우선 선택
+    for (let i = 0; i < FONT_COLOR_PRESETS.length; i++) {
+      const candidate = FONT_COLOR_PRESETS[(nextPresetIdx + i) % FONT_COLOR_PRESETS.length];
+      if (!usedHexes.has(candidate.hex.toLowerCase())) {
+        usedHexes.add(candidate.hex.toLowerCase());
+        nextPresetIdx = (nextPresetIdx + i + 1) % FONT_COLOR_PRESETS.length;
+        return { hex: candidate.hex, tag: candidate.tag };
+      }
+    }
+    const fallback = FONT_COLOR_PRESETS[nextPresetIdx % FONT_COLOR_PRESETS.length];
+    nextPresetIdx = (nextPresetIdx + 1) % FONT_COLOR_PRESETS.length;
+    return { hex: fallback.hex, tag: fallback.tag };
+  };
+
+  return order.map((key) => {
+    const assigned = explicitColorMap.get(key) || pickNextPreset();
+    return {
+      key,
+      label: labelMap.get(key) || key,
+      colorHex: assigned.hex,
+      colorTag: assigned.tag,
+      lineCount: countMap.get(key) || 1,
+    };
+  });
+}
+
+/**
+ * 대본 텍스트 전체에서 같은 발표자의 모든 줄에 동일한 {색상} 태그를 일괄 적용/통일합니다.
+ * - colorOverrides: 특정 발표자(key)의 색상을 사용자가 지정한 태그(예: '핑크')로 변경할 때 사용
+ */
+export function unifySpeakerColorsInScript(
+  text: string,
+  colorOverrides?: Record<string, string>
+): string {
+  const speakers = detectSpeakersAndColors(text);
+  if (speakers.length === 0) return text;
+
+  const speakerTagMap = new Map<string, string>();
+  speakers.forEach((sp) => {
+    const overrideTag = colorOverrides?.[sp.key];
+    speakerTagMap.set(sp.key, overrideTag || sp.colorTag);
+  });
+
+  const rawLines = text.split('\n');
+  let activeSpeakerTag: string | undefined;
+
+  const updatedLines = rawLines.map((rawLine) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      activeSpeakerTag = undefined;
+      return rawLine;
+    }
+
+    const { rest } = extractLeadingLineColor(trimmed);
+    const cleanCheck = rest.replace(/\{([^/}]+)\}/g, '').replace(/\{\/[^}]*\}/g, '').trim();
+    if (/^#{1,3}\s+/.test(cleanCheck) || /^\[([^\]]+)\]$/.test(cleanCheck)) {
+      activeSpeakerTag = undefined;
+      return rawLine;
+    }
+
+    const parsed = parseSpeakerPrefix(rest);
+    if (parsed) {
+      const key = normalizeSpeakerKey(parsed.speakerLabel);
+      const targetTag = speakerTagMap.get(key);
+      activeSpeakerTag = targetTag;
+
+      if (!targetTag) return rawLine;
+
+      // 기존 줄 앞 색상 태그를 제거한 순수 화자+대사 부분에 통일된 {색상} 태그 부여
+      const withoutLeadingTag = rest.replace(/^\{([^/}]+)\}\s*/, (match, tag) =>
+        FONT_COLOR_MAP[tag.trim().toLowerCase()] ? '' : match
+      );
+      return `{${targetTag}} ${withoutLeadingTag}`;
+    }
+
+    // 발표자 바로 아래 이어지는 연속 대사 줄 (빈 줄 없이 이어진 경우)도 같은 색상으로 통일
+    if (activeSpeakerTag) {
+      return `{${activeSpeakerTag}} ${rest}`;
+    }
+
+    return rawLine;
+  });
+
+  return updatedLines.join('\n');
+}
+
+/**
+ * 대본 텍스트를 문장(Sentence) 단위의 라인 구조, 단어 토큰, 챕터 태그, 폰트 색상, 감지된 발표자 목록으로 파싱
  */
 export function tokenizeScript(text: string): {
   tokens: WordToken[];
   lines: ScriptLine[];
   chapters: ChapterMarker[];
   sentenceLines: ScriptLine[];
+  speakers: SpeakerColorAssignment[];
 } {
+  const speakers = detectSpeakersAndColors(text);
+  const autoSpeakerColorMap = new Map<string, string>();
+  speakers.forEach((sp) => autoSpeakerColorMap.set(sp.key, sp.colorHex));
+
   const rawLines = text.split('\n');
   const tokens: WordToken[] = [];
   const lines: ScriptLine[] = [];
@@ -268,12 +547,16 @@ export function tokenizeScript(text: string): {
   let tokenCounter = 0;
   let lineCounter = 0;
   let sentenceCounter = 0;
+  let activeContinuationSpeakerColor: string | undefined;
+  let pendingSpeakerLabel: string | undefined;
 
   rawLines.forEach((rawLineText) => {
     let workingLine = rawLineText.trim();
 
-    // 빈 줄 처리
+    // 빈 줄 처리 (빈 줄을 만나면 이전 화자 이어쓰기 색상 초기화)
     if (!workingLine) {
+      activeContinuationSpeakerColor = undefined;
+      pendingSpeakerLabel = undefined;
       lines.push({
         lineIndex: lineCounter++,
         sentenceIndex: -1,
@@ -284,32 +567,10 @@ export function tokenizeScript(text: string): {
     }
 
     // 1. 줄 시작 부분에 전체 줄 색상 태그가 있는 경우 확인
-    // - 줄에 닫는 태그 {/} 가 없거나,
-    // - 줄 시작 태그가 공백으로 구분되고({노랑} ...) 그 뒤 첫 {/} 이전에 또 다른 인라인 색상 태그({빨강} 등)가 먼저 나오면
-    //   줄 전체 기본색({노랑}) + 인라인 강조({빨강}...{/}) 중첩 구문으로 인식하여 줄 기본색을 보존합니다.
-    let lineDefaultColor: string | undefined;
-    const hasClosingTagInLine = /\{\/[^}]*\}/.test(workingLine);
-    const lineColorMatch = workingLine.match(/^\{([^/}]+)\}(\s*)/);
-
-    if (lineColorMatch) {
-      const tagKey = lineColorMatch[1].trim().toLowerCase();
-      if (FONT_COLOR_MAP[tagKey]) {
-        const restAfterTag = workingLine.slice(lineColorMatch[0].length);
-        const firstCloseIdx = restAfterTag.search(/\{\/[^}]*\}/);
-        const nextOpenIdx = restAfterTag.search(/\{([^/}]+)\}/);
-        const hasLeadingSpace = lineColorMatch[2].length > 0;
-        const isLineLevelWithInnerInline =
-          hasLeadingSpace &&
-          firstCloseIdx !== -1 &&
-          nextOpenIdx !== -1 &&
-          nextOpenIdx < firstCloseIdx;
-
-        if (!hasClosingTagInLine || isLineLevelWithInnerInline) {
-          lineDefaultColor = FONT_COLOR_MAP[tagKey];
-          workingLine = restAfterTag.trim();
-        }
-      }
-    }
+    const leadingColor = extractLeadingLineColor(workingLine);
+    let lineDefaultColor: string | undefined = leadingColor.colorHex;
+    const hasClosingTagInLine = leadingColor.hasClosingTag;
+    workingLine = leadingColor.rest;
 
     if (!workingLine) {
       lines.push({
@@ -339,6 +600,8 @@ export function tokenizeScript(text: string): {
     }
 
     if (chapterTitle) {
+      activeContinuationSpeakerColor = undefined;
+      pendingSpeakerLabel = undefined;
       const thisLineIdx = lineCounter++;
       chapters.push({
         id: `chap-${thisLineIdx}`,
@@ -358,24 +621,51 @@ export function tokenizeScript(text: string): {
       return;
     }
 
-    // 3. 토크형 화자 이름 표시 추출 (예: "[진행자] 안녕하세요..." 또는 "{노랑} [출연자A] 반갑습니다...")
+    // 3. 발표자(화자) 이름 추출 및 같은 발표자 자동 동일 색상 적용
+    // 지원 형식: "[진행자] 안녕하세요...", "{노랑} [출연자A] 반갑습니다...", "진행자: 안녕하세요...", 단독 "진행자:" 헤더
     let lineSpeakerLabel: string | undefined;
     let speakerColor: string | undefined = lineDefaultColor;
 
-    // 줄 맨 앞에 인라인 색상 태그 + [화자] 형태가 있는 경우도 지원
-    const coloredSpeakerMatch = workingLine.match(/^(?:\{([^/}]+)\}\s*)?\[([^\]]+)\](?:\{\/[^}]*\})?\s+(.+)$/);
-    if (coloredSpeakerMatch) {
-      if (coloredSpeakerMatch[1]) {
-        const cKey = coloredSpeakerMatch[1].trim().toLowerCase();
-        if (FONT_COLOR_MAP[cKey]) {
-          speakerColor = FONT_COLOR_MAP[cKey];
-          if (!hasClosingTagInLine) {
-            lineDefaultColor = speakerColor;
-          }
+    const parsedSpeaker = parseSpeakerPrefix(workingLine);
+    if (parsedSpeaker) {
+      const spKey = normalizeSpeakerKey(parsedSpeaker.speakerLabel);
+      const unifiedSpeakerHex = autoSpeakerColorMap.get(spKey);
+
+      lineSpeakerLabel = parsedSpeaker.speakerLabel;
+
+      if (parsedSpeaker.inlineColorHex) {
+        speakerColor = parsedSpeaker.inlineColorHex;
+        if (!hasClosingTagInLine) {
+          lineDefaultColor = speakerColor;
         }
+      } else if (!lineDefaultColor && unifiedSpeakerHex) {
+        // 명시적 색상 태그가 없는 줄이라도 같은 발표자라면 자동으로 동일한 색상 적용!
+        lineDefaultColor = unifiedSpeakerHex;
+        speakerColor = unifiedSpeakerHex;
+      } else if (lineDefaultColor) {
+        speakerColor = lineDefaultColor;
       }
-      lineSpeakerLabel = coloredSpeakerMatch[2].trim();
-      workingLine = coloredSpeakerMatch[3].trim();
+
+      activeContinuationSpeakerColor = speakerColor || unifiedSpeakerHex;
+
+      // 단독 "진행자:" 헤더 줄인 경우 다음 줄 대사에 화자 배지와 색상을 물려줌
+      if (parsedSpeaker.isStandaloneSpeakerHeader) {
+        pendingSpeakerLabel = parsedSpeaker.speakerLabel;
+        return;
+      }
+
+      pendingSpeakerLabel = undefined;
+      workingLine = parsedSpeaker.restText;
+    } else {
+      if (pendingSpeakerLabel) {
+        lineSpeakerLabel = pendingSpeakerLabel;
+        pendingSpeakerLabel = undefined;
+      }
+      if (!lineDefaultColor && activeContinuationSpeakerColor) {
+        // 발표자 줄 바로 아래에 빈 줄 없이 이어지는 같은 발표자의 대사도 동일 색상 자동 상속
+        lineDefaultColor = activeContinuationSpeakerColor;
+        speakerColor = activeContinuationSpeakerColor;
+      }
     }
 
     // 4. 한 줄에 여러 문장이 있는 경우 문장 부호(. ? !) 기준으로 분리하되 인라인 색상 상태는 유지
@@ -495,7 +785,7 @@ export function tokenizeScript(text: string): {
     }
   });
 
-  return { tokens, lines, chapters, sentenceLines };
+  return { tokens, lines, chapters, sentenceLines, speakers };
 }
 
 /**
