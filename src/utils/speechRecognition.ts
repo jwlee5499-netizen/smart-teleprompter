@@ -75,11 +75,27 @@ export const FONT_COLOR_PRESETS: FontColorPreset[] = [
   },
   {
     tag: '민트',
-    label: '민트',
+    label: '민트 (출연자7)',
     hex: '#2dd4bf',
     bgClass: 'bg-teal-400',
     borderClass: 'border-teal-400/60',
     textClass: 'text-teal-300',
+  },
+  {
+    tag: '연두',
+    label: '연두 (출연자8)',
+    hex: '#a3e635',
+    bgClass: 'bg-lime-400',
+    borderClass: 'border-lime-400/60',
+    textClass: 'text-lime-300',
+  },
+  {
+    tag: '라벤더',
+    label: '라벤더 (출연자9)',
+    hex: '#a5b4fc',
+    bgClass: 'bg-indigo-300',
+    borderClass: 'border-indigo-400/60',
+    textClass: 'text-indigo-300',
   },
   {
     tag: '빨강',
@@ -113,6 +129,13 @@ export const FONT_COLOR_MAP: Record<string, string> = {
   purple: '#c084fc',
   민트: '#2dd4bf',
   mint: '#2dd4bf',
+  연두: '#a3e635',
+  라임: '#a3e635',
+  lime: '#a3e635',
+  라벤더: '#a5b4fc',
+  남보라: '#a5b4fc',
+  lavender: '#a5b4fc',
+  indigo: '#a5b4fc',
   빨강: '#f87171',
   레드: '#f87171',
   red: '#f87171',
@@ -256,21 +279,149 @@ export interface SpeakerColorAssignment {
   colorHex: string;
   colorTag: string;
   lineCount: number;
+  isCustom?: boolean;
 }
 
-const NON_SPEAKER_COLON_WORDS = new Set([
-  '참고', '주의', '예시', '예', '시간', '장소', '일시', '날짜', '제목', '주제',
-  '내용', '목차', '요약', '결론', '배경', '포인트', '핵심', '팁', 'tip', 'note',
+export interface SpeakerDetectionOptions {
+  customSpeakers?: string[];
+  excludedSpeakers?: string[];
+  speakerColors?: Record<string, string>;
+}
+
+const NON_SPEAKER_LABELS = new Set([
+  '참고', '주의', '예시', '예', '시간', '장소', '일시', '날짜', '제목', '부제', '주제', '소주제',
+  '내용', '목차', '요약', '결론', '배경', '포인트', '핵심', '팁', 'tip', 'note', '메모', '비고',
+  '대상', '목적', '목표', '개요', '구성', '순서', '분량', '러닝타임', '예상시간', '번호', '순번', '구분', '대사', '멘트',
   'http', 'https', 'url', 'link', '링크', '출처', '자료',
+  '자막', '화면', '자료화면', '인서트', '영상', '오디오', '음향', '효과음', '배경음', '음악',
+  'bgm', 'sfx', 'cg', 'vcr', 'vtr', 'pip', '카메라', '조명', '무대', '연출', '지문', '장면', '씬', 'scene', 'cut', '컷',
+  '오프닝', '인트로', '본론', '클로징', '아웃트로', '엔딩', '코너', '파트', '섹션', '챕터', '항목',
+  '웃음', '박수', '침묵', '정적', '잠시멈춤', '잠시후', '함께', '일동', '화면전환', '효과', '전환', '끝', '마무리',
 ]);
 
+const CAST_LIST_HEADER_LABELS = new Set([
+  '출연', '출연자', '출연진', '등장인물', '참석자', '발표자목록', '패널목록', '진행진', '출연자목록',
+]);
+
+const NON_SPEAKER_FIRST_WORDS = new Set([
+  '네', '예', '아니', '아니요', '아', '어', '음', '그', '이', '저', '자', '이제', '여기', '저기', '거기',
+  '오늘', '어제', '내일', '지금', '방금', '먼저', '우선', '다음', '다음으로', '마지막으로', '끝으로',
+  '그리고', '하지만', '그러나', '그래서', '그런데', '또한', '그러면', '그럼', '따라서', '즉', '특히', '물론',
+  '혹시', '만약', '만일', '정말', '진짜', '사실', '실제로', '매우', '아주', '너무', '조금', '약간', '가장',
+  '저는', '제가', '나는', '내가', '우리', '우리는', '우리가', '여러분', '여러분들', '모두', '다들', '함께',
+  '안녕하세요', '반갑습니다', '감사합니다', '고맙습니다', '맞습니다', '그렇습니다', '좋습니다', '알겠습니다',
+  '첫째', '둘째', '셋째', '첫번째', '두번째', '세번째', '하나', '둘', '셋', '왜냐하면', '이렇게', '그렇게',
+  '이때', '그때', '여기서', '거기서', '앞으로', '지금부터', '계속해서', '이어서', '참고로', '결론적으로',
+  'the', 'and', 'but', 'for', 'this', 'that', 'hello', 'thank', 'thanks', 'yes', 'no', 'well', 'now', 'so',
+]);
+
+const SPEAKER_ROLE_REGEX =
+  /^(?:진행자?|사회자?|엠씨|mc|호스트|host|아나운서|캐스터|리포터|기자|출연자?|출연진|게스트|guest|패널|panel|강사|교수|선생님|박사|원장|대표|팀장|실장|부장|과장|작가|감독|pd|피디|질문자?|답변자?|인터뷰어|인터뷰이|나레이터|내레이터|내레이션|성우|화자|발표자|해설자?|상담사|내담자|전문가|의사|변호사|학생|멘토|멘티|남자?|여자?|남성|여성|진행|사회|질문|답변|스피커|speaker|moderator|panelist|presenter|interviewer|interviewee|narrator|q|a)(?:\s*[a-zA-Z0-9가-힣]{0,4})?$/i;
+
+const SPEAKER_HONORIFIC_SUFFIX_REGEX =
+  /^[가-힣a-zA-Z]{2,8}(?:님|씨|교수님?|박사님?|선생님|원장님?|대표님?|팀장님?|실장님?|부장님?|과장님?|기자님?|작가님?|감독님?|강사님?|아나운서|변호사|의사|위원장?|의원|사장님?|회장님?|mc|pd)$/i;
+
+const STAGE_DIRECTION_HINTS =
+  /웃음|박수|침묵|정적|멈춤|화면|자료|자막|효과|bgm|sfx|전환|등장|퇴장|고개|끄덕|미소|시선|카메라|초|분|인사/i;
+
 export function normalizeSpeakerKey(label: string): string {
-  return label.trim().replace(/\s+/g, ' ').toLowerCase();
+  return label
+    .trim()
+    .replace(/^[▶▷▸●○■□◆◇▪•\-\*]+\s*/, '')
+    .replace(/^[\[\(\【\<\《\「]+|[\]\)\】\>\》\」]+$/g, '')
+    .replace(/[:：]+$/, '')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
+
+function cleanSpeakerDisplayLabel(label: string): string {
+  return label
+    .trim()
+    .replace(/^[▶▷▸●○■□◆◇▪•\-\*]+\s*/, '')
+    .replace(/^[\[\(\【\<\《\「]+|[\]\)\】\>\》\」]+$/g, '')
+    .replace(/[:：]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isTimeOrSectionLabel(label: string): boolean {
+  const clean = label.trim();
+  if (/^\d+(?:[:.\-~]\d+)*$/.test(clean)) return true;
+  if (/^(?:오전|오후|am|pm)\s*\d{1,2}$/i.test(clean)) return true;
+  if (/^\d+\s*(?:분|초|시간|부|장|절|화|회|강|차시|단계|번)$/.test(clean)) return true;
+  if (/^(?:part|step|scene|cut|chapter|section|ep|s#)\s*\d+$/i.test(clean)) return true;
+  if (/^(?:제\s*)?\d+\s*(?:부|장|파트|챕터|코너|주제|단계).*$/i.test(clean)) return true;
+  return false;
+}
+
+function isNonSpeakerLabel(rawLabel: string): boolean {
+  const clean = cleanSpeakerDisplayLabel(rawLabel);
+  if (!clean || clean.length > 18) return true;
+  if (/[.?!,;"'`~@#%^&*+=\\]/.test(clean)) return true;
+  if (isTimeOrSectionLabel(clean)) return true;
+  const key = normalizeSpeakerKey(clean);
+  if (!key || NON_SPEAKER_LABELS.has(key)) return true;
+  return false;
+}
+
+function isLikelySpeakerRole(rawLabel: string): boolean {
+  const clean = cleanSpeakerDisplayLabel(rawLabel);
+  if (!clean || isNonSpeakerLabel(clean)) return false;
+  const withoutParen = clean.replace(/\([^)]*\)/g, '').trim();
+  if (!withoutParen) return false;
+  return (
+    SPEAKER_ROLE_REGEX.test(withoutParen) ||
+    SPEAKER_HONORIFIC_SUFFIX_REGEX.test(withoutParen.replace(/\s+/g, ''))
+  );
+}
+
+function isLikelyCastListHeader(rawCandidate: string, restText: string): string[] | null {
+  const key = normalizeSpeakerKey(rawCandidate);
+  if (!CAST_LIST_HEADER_LABELS.has(key)) return null;
+  const trimmedRest = restText.trim();
+  if (!trimmedRest) return null;
+  // 대사 문장(예: "출연자: 안녕하세요 반갑습니다.")은 출연자 목록이 아니라 실제 대사임
+  if (/[.?!]$/.test(trimmedRest) || trimmedRest.length > 90) return null;
+  const parts = trimmedRest
+    .split(/[,/·•&、]|\s+및\s+/)
+    .map((p) => cleanSpeakerDisplayLabel(p))
+    .filter((p) => p.length >= 1 && p.length <= 16 && !isNonSpeakerLabel(p));
+  if (parts.length >= 2) {
+    return parts;
+  }
+  return null;
+}
+
+function isValidSingleSpaceSpeakerCandidate(token: string): boolean {
+  const clean = cleanSpeakerDisplayLabel(token);
+  if (!clean || clean.length > 10) return false;
+  if (isNonSpeakerLabel(clean)) return false;
+  const key = normalizeSpeakerKey(clean);
+  if (NON_SPEAKER_FIRST_WORDS.has(key)) return false;
+  // 동사/형용사 종결어미 또는 조사로 끝나는 일반 어절 차단 (단, 알려진 역할명/직함은 허용)
+  if (
+    !isLikelySpeakerRole(clean) &&
+    /(?:습니다|ㅂ니다|세요|세요|까요|네요|군요|지만|에서|으로|에게|한테|까지|부터|처럼|보다|라고|하고|하는|되는|있는|없는|했던|했다|한다|된다|이다)$/.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+  // 2글자 이상 일반 단어 중 끝이 흔한 조사(은/는/이/가/을/를/에/도/만/로/와/과)인 경우 차단
+  // (한국 이름 끝글자 '이'가 있을 수 있어 '이'는 3글자 이름 허용하되 2글자는 역할명 외 차단)
+  if (!isLikelySpeakerRole(clean) && clean.length >= 2 && /[은는가를을에도만으로과와]$/.test(clean)) {
+    return false;
+  }
+  return true;
 }
 
 function getTagForHex(hex: string): string {
   const found = FONT_COLOR_PRESETS.find((p) => p.hex.toLowerCase() === hex.toLowerCase());
   return found ? found.tag : '노랑';
+}
+
+function getHexForTag(tag: string): string | undefined {
+  return FONT_COLOR_MAP[tag.trim().toLowerCase()];
 }
 
 function extractLeadingLineColor(line: string): {
@@ -311,79 +462,113 @@ function extractLeadingLineColor(line: string): {
   return { rest: trimmed, hasClosingTag };
 }
 
-function parseSpeakerPrefix(workingLine: string): {
+interface ParsedSpeakerMatch {
   speakerLabel: string;
+  speakerKey: string;
   inlineColorHex?: string;
   inlineColorTag?: string;
   restText: string;
   isStandaloneSpeakerHeader?: boolean;
-} | null {
-  // 1) 대괄호 화자 형식: [진행자] 안녕하세요... 또는 {노랑}[진행자]{/} 안녕하세요...
-  const bracketMatch = workingLine.match(/^(?:\{([^/}]+)\}\s*)?\[([^\]]+)\](?:\{\/[^}]*\})?\s+(.+)$/);
-  if (bracketMatch) {
-    let inlineColorHex: string | undefined;
-    let inlineColorTag: string | undefined;
-    if (bracketMatch[1]) {
-      const cKey = bracketMatch[1].trim().toLowerCase();
-      if (FONT_COLOR_MAP[cKey]) {
-        inlineColorHex = FONT_COLOR_MAP[cKey];
-        inlineColorTag = getTagForHex(inlineColorHex);
-      }
+  matchStyle: 'bracket' | 'colon' | 'delimiter' | 'standalone-bracket' | 'standalone-plain' | 'space';
+}
+
+function parseExplicitSpeakerPrefix(workingLine: string): ParsedSpeakerMatch | null {
+  // 선택적 선행 글머리 기호(▶, ●, ■, -) 제거 후 검사
+  const strippedBullet = workingLine.replace(/^[▶▷▸●○■□◆◇▪•]\s+/, '').trim();
+  const inlineColorPrefix = strippedBullet.match(/^\{([^/}]+)\}\s*/);
+  let inlineColorHex: string | undefined;
+  let inlineColorTag: string | undefined;
+  let candidateLine = strippedBullet;
+
+  if (inlineColorPrefix) {
+    const cKey = inlineColorPrefix[1].trim().toLowerCase();
+    if (FONT_COLOR_MAP[cKey]) {
+      inlineColorHex = FONT_COLOR_MAP[cKey];
+      inlineColorTag = getTagForHex(inlineColorHex);
+      candidateLine = strippedBullet.slice(inlineColorPrefix[0].length).trim();
     }
-    const label = bracketMatch[2].trim();
-    if (label) {
+  }
+
+  // 1) 괄호형 화자 + 대사: [진행자] 대사, [진행자]: 대사, 【진행자】 대사, <진행자> 대사, 《진행자》 대사, 「진행자」 대사, (진행자) 대사
+  const bracketPairs: Array<[string, string, boolean]> = [
+    ['\\[', '\\]', false],
+    ['【', '】', false],
+    ['<', '>', false],
+    ['《', '》', false],
+    ['「', '」', false],
+    ['\\(', '\\)', true], // 둥근 괄호는 (웃음), (자료화면) 같은 지문 제외 검사 수행
+  ];
+
+  for (const [openRe, closeRe, isRoundParen] of bracketPairs) {
+    const re = new RegExp(`^${openRe}([^${closeRe}\\r\\n]{1,20})${closeRe}(?:\\{\\/[^}]*\\})?\\s*(?:[:：\\-/|]\\s*)?(.+)$`);
+    const m = candidateLine.match(re);
+    if (m) {
+      const label = cleanSpeakerDisplayLabel(m[1]);
+      const rest = m[2].trim();
+      if (!label || !rest) continue;
+      if (isNonSpeakerLabel(label)) continue;
+      if (isRoundParen && (STAGE_DIRECTION_HINTS.test(label) || label.length > 10)) continue;
       return {
         speakerLabel: label,
+        speakerKey: normalizeSpeakerKey(label),
         inlineColorHex,
         inlineColorTag,
-        restText: bracketMatch[3].trim(),
+        restText: rest,
+        matchStyle: 'bracket',
       };
     }
   }
 
-  // 2) 콜론 화자 형식: "진행자: 안녕하세요...", "김철수 교수 : 반갑습니다", "MC: ..."
-  const colonMatch = workingLine.match(
-    /^(?:\{([^/}]+)\}\s*)?([가-힣a-zA-Z0-9][가-힣a-zA-Z0-9_\s·-]{0,11})\s*[:：]\s*(.*)$/
+  // 2) 콜론형 화자: "진행자: 대사", "김철수(MC): 대사", "김철수 교수님 : 대사", 단독 "진행자:"
+  const colonMatch = candidateLine.match(
+    /^([가-힣a-zA-Z0-9][가-힣a-zA-Z0-9_\s·\-()]{0,17})\s*[:：]\s*(.*)$/
   );
   if (colonMatch) {
-    const rawCandidate = colonMatch[2].trim();
-    const rest = colonMatch[3].trim();
-    const lowerCandidate = rawCandidate.toLowerCase();
+    const rawCandidate = cleanSpeakerDisplayLabel(colonMatch[1]);
+    const rest = colonMatch[2].trim();
     const spaceCount = (rawCandidate.match(/\s+/g) || []).length;
 
-    const isInvalidName =
+    const isInvalid =
       !rawCandidate ||
-      /^\d+$/.test(rawCandidate) ||
-      spaceCount > 1 ||
-      NON_SPEAKER_COLON_WORDS.has(lowerCandidate) ||
-      /^\/\//.test(rest); // URL (http://...) 차단
+      spaceCount > 2 ||
+      isNonSpeakerLabel(rawCandidate) ||
+      /^\/\//.test(rest) || // URL (http://...) 차단
+      isLikelyCastListHeader(rawCandidate, rest) !== null;
 
-    if (!isInvalidName) {
-      let inlineColorHex: string | undefined;
-      let inlineColorTag: string | undefined;
-      if (colonMatch[1]) {
-        const cKey = colonMatch[1].trim().toLowerCase();
-        if (FONT_COLOR_MAP[cKey]) {
-          inlineColorHex = FONT_COLOR_MAP[cKey];
-          inlineColorTag = getTagForHex(inlineColorHex);
-        }
-      }
-
-      if (rest.length > 0) {
-        return {
-          speakerLabel: rawCandidate,
-          inlineColorHex,
-          inlineColorTag,
-          restText: rest,
-        };
-      }
-      // 단독 "진행자:" 헤더 줄 (다음 줄에 대사가 이어지는 형식)
+    if (!isInvalid) {
       return {
         speakerLabel: rawCandidate,
+        speakerKey: normalizeSpeakerKey(rawCandidate),
         inlineColorHex,
         inlineColorTag,
-        restText: '',
-        isStandaloneSpeakerHeader: true,
+        restText: rest,
+        isStandaloneSpeakerHeader: rest.length === 0,
+        matchStyle: 'colon',
+      };
+    }
+  }
+
+  // 3) 탭(\t), 2칸 이상 공백, 슬래시(/), 파이프(|), 대시(-/–/—) 구분 화자 형식
+  // 예: "진행자\t안녕하세요", "김철수   반갑습니다", "진행자 / 안녕하세요", "김철수 - 안녕하세요"
+  const delimMatch = candidateLine.match(
+    /^([가-힣a-zA-Z0-9][가-힣a-zA-Z0-9_·()]{0,13})(?:\t+|\s{2,}|\s+[\/|–—-]\s+)(.+)$/
+  );
+  if (delimMatch) {
+    const rawCandidate = cleanSpeakerDisplayLabel(delimMatch[1]);
+    const rest = delimMatch[2].trim();
+    if (
+      rawCandidate &&
+      rest &&
+      !isNonSpeakerLabel(rawCandidate) &&
+      !NON_SPEAKER_FIRST_WORDS.has(normalizeSpeakerKey(rawCandidate))
+    ) {
+      return {
+        speakerLabel: rawCandidate,
+        speakerKey: normalizeSpeakerKey(rawCandidate),
+        inlineColorHex,
+        inlineColorTag,
+        restText: rest,
+        matchStyle: 'delimiter',
       };
     }
   }
@@ -391,54 +576,389 @@ function parseSpeakerPrefix(workingLine: string): {
   return null;
 }
 
+function matchStandaloneBracketLine(workingLine: string): {
+  label: string;
+  key: string;
+  inlineColorHex?: string;
+  inlineColorTag?: string;
+} | null {
+  const cleanLine = workingLine.replace(/^[▶▷▸●○■□◆◇▪•]\s+/, '').trim();
+  const m = cleanLine.match(/^(?:\{([^/}]+)\}\s*)?[\[\【\<\《\「]([^\]\】\>\》\」\r\n]{1,20})[\]\】\>\》\」](?:\{\/[^}]*\})?\s*[:：]?$/);
+  if (!m) return null;
+  let inlineColorHex: string | undefined;
+  let inlineColorTag: string | undefined;
+  if (m[1]) {
+    const hex = getHexForTag(m[1]);
+    if (hex) {
+      inlineColorHex = hex;
+      inlineColorTag = getTagForHex(hex);
+    }
+  }
+  const label = cleanSpeakerDisplayLabel(m[2]);
+  if (!label) return null;
+  return {
+    label,
+    key: normalizeSpeakerKey(label),
+    inlineColorHex,
+    inlineColorTag,
+  };
+}
+
+function matchStandalonePlainCandidate(workingLine: string): {
+  label: string;
+  key: string;
+} | null {
+  const cleanLine = workingLine
+    .replace(/\{([^/}]+)\}/g, '')
+    .replace(/\{\/[^}]*\}/g, '')
+    .replace(/^[▶▷▸●○■□◆◇▪•]\s+/, '')
+    .trim();
+  if (!cleanLine || cleanLine.length > 14) return null;
+  if (/^#{1,3}\s+/.test(cleanLine)) return null;
+  if (/^[\[\(\【\<\《\「]/.test(cleanLine)) return null;
+  if (isNonSpeakerLabel(cleanLine)) return null;
+  if ((cleanLine.match(/\s+/g) || []).length > 1) return null;
+  if (!/^[가-힣a-zA-Z0-9][가-힣a-zA-Z0-9_\s·\-()]{0,13}$/.test(cleanLine)) return null;
+  if (NON_SPEAKER_FIRST_WORDS.has(normalizeSpeakerKey(cleanLine))) return null;
+  if (
+    !isLikelySpeakerRole(cleanLine) &&
+    /(?:습니다|ㅂ니다|세요|까요|네요|군요|했다|한다|된다|이다|해요|예요|에요)$/.test(cleanLine)
+  ) {
+    return null;
+  }
+  return {
+    label: cleanSpeakerDisplayLabel(cleanLine),
+    key: normalizeSpeakerKey(cleanLine),
+  };
+}
+
+interface AnalyzedScriptSpeakers {
+  speakers: SpeakerColorAssignment[];
+  lineMatches: Map<number, ParsedSpeakerMatch>;
+  castHeaderLineIndices: Set<number>;
+}
+
 /**
- * 대본 전체를 분석하여 발표자(화자) 목록과 각 발표자별 통일 색상을 결정합니다.
- * - 같은 발표자는 대본 어디에 등장하든 항상 동일한 색상을 배정받습니다.
- * - 이미 특정 발표자에 지정된 색상이 있으면 그 색상을 우선 유지합니다.
+ * 대본 전체를 다단계(Multi-pass)로 분석하여:
+ * 1) 출연자 목록 헤더(출연자: A, B, C) 및 사용자 추가 출연자 인식
+ * 2) 명시적 화자 형식([이름], [이름]:, 이름:, 이름 /, 이름\t, 이름   등) 추출
+ * 3) 표/방송대본에서 흔한 단독 화자 줄([이름], 이름) 및 단일 공백 화자 접두사(이름 대사) 자동 추론
+ * 4) 대본 내 총 출연자 수를 정확히 파악하고 충돌 없는 통일 색상 배정
  */
-export function detectSpeakersAndColors(text: string): SpeakerColorAssignment[] {
+function analyzeScriptSpeakers(
+  text: string,
+  options?: SpeakerDetectionOptions
+): AnalyzedScriptSpeakers {
   const rawLines = text.split('\n');
+  const excludedSet = new Set((options?.excludedSpeakers || []).map(normalizeSpeakerKey).filter(Boolean));
+  const customSpeakerMap = new Map<string, string>();
+  (options?.customSpeakers || []).forEach((name) => {
+    const clean = cleanSpeakerDisplayLabel(name);
+    const key = normalizeSpeakerKey(clean);
+    if (clean && key && !excludedSet.has(key) && !customSpeakerMap.has(key)) {
+      customSpeakerMap.set(key, clean);
+    }
+  });
+
+  const castHintMap = new Map<string, string>();
+  const castHeaderLineIndices = new Set<number>();
+
+  // 전처리된 라인 정보 저장
+  const preparedLines = rawLines.map((raw, idx) => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return { idx, empty: true, rest: '', cleanCheck: '', colorHex: undefined as string | undefined, colorTag: undefined as string | undefined };
+    }
+    const leading = extractLeadingLineColor(trimmed);
+    const cleanCheck = leading.rest.replace(/\{([^/}]+)\}/g, '').replace(/\{\/[^}]*\}/g, '').trim();
+    return {
+      idx,
+      empty: !leading.rest,
+      rest: leading.rest,
+      cleanCheck,
+      colorHex: leading.colorHex,
+      colorTag: leading.colorTag,
+    };
+  });
+
+  // 다음 비어있지 않은 줄 찾기 (최대 1개 빈 줄 건너뛰기 허용)
+  const getNextNonEmptyLine = (lineIdx: number) => {
+    for (let j = lineIdx + 1; j < preparedLines.length && j <= lineIdx + 2; j++) {
+      if (!preparedLines[j].empty) return preparedLines[j];
+    }
+    return null;
+  };
+
+  // Pass 0: 출연자 목록 헤더 감지 (예: "출연자: 유재석, 박명수, 정준하")
+  preparedLines.forEach((pl) => {
+    if (pl.empty || /^#{1,3}\s+/.test(pl.cleanCheck)) return;
+    const colon = pl.cleanCheck.match(/^([가-힣a-zA-Z0-9\s]{1,12})\s*[:：]\s*(.+)$/);
+    if (colon) {
+      const castNames = isLikelyCastListHeader(colon[1], colon[2]);
+      if (castNames) {
+        castHeaderLineIndices.add(pl.idx);
+        castNames.forEach((name) => {
+          const key = normalizeSpeakerKey(name);
+          if (key && !excludedSet.has(key) && !castHintMap.has(key)) {
+            castHintMap.set(key, name);
+          }
+        });
+      }
+    }
+  });
+
+  // Pass 1: 명시적 화자 형식 탐색
+  const lineMatches = new Map<number, ParsedSpeakerMatch>();
+  const explicitKeys = new Set<string>();
+
+  preparedLines.forEach((pl) => {
+    if (pl.empty || castHeaderLineIndices.has(pl.idx) || /^#{1,3}\s+/.test(pl.cleanCheck)) return;
+    const explicit = parseExplicitSpeakerPrefix(pl.rest);
+    if (explicit && !excludedSet.has(explicit.speakerKey)) {
+      lineMatches.set(pl.idx, explicit);
+      explicitKeys.add(explicit.speakerKey);
+    }
+  });
+
+  const knownKeys = new Set<string>([
+    ...customSpeakerMap.keys(),
+    ...castHintMap.keys(),
+    ...explicitKeys,
+  ]);
+
+  // 알려진 커스텀/출연자 목록 이름을 긴 이름 우선으로 정렬 (다어절 이름 예: "김철수 교수" 우선 매칭)
+  const knownLabelEntries: Array<{ key: string; label: string }> = [];
+  customSpeakerMap.forEach((label, key) => knownLabelEntries.push({ key, label }));
+  castHintMap.forEach((label, key) => {
+    if (!customSpeakerMap.has(key)) knownLabelEntries.push({ key, label });
+  });
+  knownLabelEntries.sort((a, b) => b.label.length - a.label.length);
+
+  // Pass 2A: 단독 괄호 화자 [이름] 및 단독 이름 줄(표/방송대본) 빈도 수집
+  const standaloneBracketCounts = new Map<string, number>();
+  const standalonePlainCounts = new Map<string, number>();
+  const standalonePlainLineIndices = new Map<number, { label: string; key: string }>();
+  const standaloneBracketLineIndices = new Map<number, { label: string; key: string; inlineColorHex?: string; inlineColorTag?: string }>();
+
+  preparedLines.forEach((pl) => {
+    if (pl.empty || lineMatches.has(pl.idx) || castHeaderLineIndices.has(pl.idx)) return;
+    if (/^#{1,3}\s+/.test(pl.cleanCheck)) return;
+
+    const sb = matchStandaloneBracketLine(pl.rest);
+    if (sb && !excludedSet.has(sb.key) && !isNonSpeakerLabel(sb.label)) {
+      standaloneBracketLineIndices.set(pl.idx, sb);
+      standaloneBracketCounts.set(sb.key, (standaloneBracketCounts.get(sb.key) || 0) + 1);
+      return;
+    }
+
+    const sp = matchStandalonePlainCandidate(pl.rest);
+    if (sp && !excludedSet.has(sp.key)) {
+      const nextLine = getNextNonEmptyLine(pl.idx);
+      // 바로 뒤에 대사(더 길거나 일반 문장)가 이어지는 단독 짧은 줄만 화자 헤더 후보로 인정
+      if (nextLine && !/^#{1,3}\s+/.test(nextLine.cleanCheck)) {
+        const nextIsAlsoPlainHeader = matchStandalonePlainCandidate(nextLine.rest) !== null && nextLine.cleanCheck.length <= 10;
+        if (!nextIsAlsoPlainHeader || knownKeys.has(sp.key)) {
+          standalonePlainLineIndices.set(pl.idx, sp);
+          standalonePlainCounts.set(sp.key, (standalonePlainCounts.get(sp.key) || 0) + 1);
+        }
+      }
+    }
+  });
+
+  // 반복 등장한 단독 일반 이름 줄 수 (예: 표 대본에 2명 이상이 번갈아 등장)
+  const repeatedStandalonePlainKeys = new Set<string>();
+  standalonePlainCounts.forEach((cnt, key) => {
+    if (cnt >= 2) repeatedStandalonePlainKeys.add(key);
+  });
+
+  // Pass 2B: 단독 괄호 화자 확정
+  standaloneBracketLineIndices.forEach((sb, idx) => {
+    const cnt = standaloneBracketCounts.get(sb.key) || 0;
+    const isSpeaker =
+      knownKeys.has(sb.key) ||
+      cnt >= 2 ||
+      isLikelySpeakerRole(sb.label);
+
+    if (isSpeaker) {
+      lineMatches.set(idx, {
+        speakerLabel: sb.label,
+        speakerKey: sb.key,
+        inlineColorHex: sb.inlineColorHex,
+        inlineColorTag: sb.inlineColorTag,
+        restText: '',
+        isStandaloneSpeakerHeader: true,
+        matchStyle: 'standalone-bracket',
+      });
+      knownKeys.add(sb.key);
+    }
+  });
+
+  // Pass 2C: 단독 일반 이름 줄 확정 (한글/워드 표 대본 및 방송 대본 지원)
+  // - 2회 이상 반복된 단독 화자 줄이 1명 이상 있거나 명시적 화자가 존재하는 대본에서는
+  //   대사 바로 위에 단독으로 서 있는 짧은 이름(1회만 발언하는 게스트 포함)도 출연자로 정확히 인식
+  const hasStandaloneHeaderPattern =
+    repeatedStandalonePlainKeys.size >= 1 ||
+    (standalonePlainLineIndices.size >= 2 && explicitKeys.size >= 1);
+
+  standalonePlainLineIndices.forEach((sp, idx) => {
+    const cnt = standalonePlainCounts.get(sp.key) || 0;
+    const isShortNameInTablePattern =
+      hasStandaloneHeaderPattern &&
+      sp.label.length >= 2 &&
+      sp.label.length <= 6 &&
+      /^[가-힣a-zA-Z0-9]+$/.test(sp.label);
+
+    const isSpeaker =
+      knownKeys.has(sp.key) ||
+      cnt >= 2 ||
+      isLikelySpeakerRole(sp.label) ||
+      isShortNameInTablePattern;
+
+    if (isSpeaker) {
+      lineMatches.set(idx, {
+        speakerLabel: sp.label,
+        speakerKey: sp.key,
+        restText: '',
+        isStandaloneSpeakerHeader: true,
+        matchStyle: 'standalone-plain',
+      });
+      knownKeys.add(sp.key);
+    }
+  });
+
+  // Pass 2D: 단일 공백 구분 화자 접두사 추론 ("유재석 안녕하세요...", "진행자 오늘 주제는...")
+  const spaceCandidateCounts = new Map<string, number>();
+  const spaceLineCandidates = new Map<number, { label: string; key: string; rest: string }>();
+
+  preparedLines.forEach((pl) => {
+    if (pl.empty || lineMatches.has(pl.idx) || castHeaderLineIndices.has(pl.idx)) return;
+    if (/^#{1,3}\s+/.test(pl.cleanCheck)) return;
+
+    // 1) 사용자 등록/출연자 목록의 다어절 이름 포함 선행 매칭 우선
+    for (const entry of knownLabelEntries) {
+      const escaped = entry.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`^${escaped}\\s+(.+)$`, 'i');
+      const m = pl.rest.match(re);
+      if (m && m[1].trim()) {
+        lineMatches.set(pl.idx, {
+          speakerLabel: entry.label,
+          speakerKey: entry.key,
+          restText: m[1].trim(),
+          matchStyle: 'space',
+        });
+        return;
+      }
+    }
+
+    // 2) 일반 단일 토큰 + 공백 + 대사 후보 수집
+    const m = pl.rest.match(/^([가-힣a-zA-Z0-9][가-힣a-zA-Z0-9_·()]{0,9})\s+(.+)$/);
+    if (!m) return;
+    const rawToken = cleanSpeakerDisplayLabel(m[1]);
+    const rest = m[2].trim();
+    if (!rawToken || !rest) return;
+    const key = normalizeSpeakerKey(rawToken);
+    if (excludedSet.has(key)) return;
+
+    if (knownKeys.has(key)) {
+      lineMatches.set(pl.idx, {
+        speakerLabel: rawToken,
+        speakerKey: key,
+        restText: rest,
+        matchStyle: 'space',
+      });
+      return;
+    }
+
+    if (isValidSingleSpaceSpeakerCandidate(rawToken)) {
+      spaceLineCandidates.set(pl.idx, { label: rawToken, key, rest });
+      spaceCandidateCounts.set(key, (spaceCandidateCounts.get(key) || 0) + 1);
+    }
+  });
+
+  const repeatedSpaceKeys = new Set<string>();
+  spaceCandidateCounts.forEach((cnt, key) => {
+    if (cnt >= 2) repeatedSpaceKeys.add(key);
+  });
+
+  // 단일 공백 형식은 오탐 방지를 위해 (2명 이상 반복 등장) 또는 (이미 다른 화자 존재 + 역할명)일 때만 승격
+  const roleSpaceKeys = new Set<string>();
+  spaceLineCandidates.forEach((cand) => {
+    if (isLikelySpeakerRole(cand.label)) {
+      roleSpaceKeys.add(cand.key);
+    }
+  });
+
+  const totalQualifiedSpaceSpeakers = new Set([...repeatedSpaceKeys, ...roleSpaceKeys]).size;
+  if (totalQualifiedSpaceSpeakers >= 2 || (knownKeys.size >= 1 && roleSpaceKeys.size >= 1)) {
+    spaceLineCandidates.forEach((cand, idx) => {
+      if (repeatedSpaceKeys.has(cand.key) || roleSpaceKeys.has(cand.key)) {
+        lineMatches.set(idx, {
+          speakerLabel: cand.label,
+          speakerKey: cand.key,
+          restText: cand.rest,
+          matchStyle: 'space',
+        });
+        knownKeys.add(cand.key);
+      }
+    });
+  }
+
+  // Pass 3: 최종 출연자 집계 및 중복 없는 색상 배정
   const order: string[] = [];
   const labelMap = new Map<string, string>();
   const explicitColorMap = new Map<string, { hex: string; tag: string }>();
   const countMap = new Map<string, number>();
 
-  for (const rawLine of rawLines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-
-    const { colorHex, colorTag, rest } = extractLeadingLineColor(trimmed);
-    if (!rest) continue;
-
-    // 챕터 제목(# ...) 제외
-    const cleanCheck = rest.replace(/\{([^/}]+)\}/g, '').replace(/\{\/[^}]*\}/g, '').trim();
-    if (/^#{1,3}\s+/.test(cleanCheck) || /^\[([^\]]+)\]$/.test(cleanCheck)) continue;
-
-    const parsed = parseSpeakerPrefix(rest);
-    if (!parsed) continue;
-
-    const key = normalizeSpeakerKey(parsed.speakerLabel);
+  preparedLines.forEach((pl) => {
+    const matched = lineMatches.get(pl.idx);
+    if (!matched) return;
+    const key = matched.speakerKey;
     if (!labelMap.has(key)) {
       order.push(key);
-      labelMap.set(key, parsed.speakerLabel);
+      labelMap.set(key, customSpeakerMap.get(key) || matched.speakerLabel);
       countMap.set(key, 0);
     }
     countMap.set(key, (countMap.get(key) || 0) + 1);
 
-    const detectedHex = parsed.inlineColorHex || colorHex;
-    const detectedTag = parsed.inlineColorTag || colorTag;
+    const detectedHex = matched.inlineColorHex || pl.colorHex;
+    const detectedTag = matched.inlineColorTag || pl.colorTag;
     if (detectedHex && detectedTag && !explicitColorMap.has(key)) {
       explicitColorMap.set(key, { hex: detectedHex, tag: detectedTag });
     }
+  });
+
+  // 사용자가 직접 추가한 출연자는 대본에 아직 0회여도 항상 목록에 표시
+  customSpeakerMap.forEach((label, key) => {
+    if (!labelMap.has(key)) {
+      order.push(key);
+      labelMap.set(key, label);
+      countMap.set(key, 0);
+    }
+  });
+
+  // 사용자 지정 색상 오버라이드 반영 (최우선 순위)
+  const finalOverrideMap = new Map<string, { hex: string; tag: string }>();
+  if (options?.speakerColors) {
+    Object.entries(options.speakerColors).forEach(([rawKey, tag]) => {
+      const k = normalizeSpeakerKey(rawKey);
+      const hex = getHexForTag(tag);
+      if (k && hex) {
+        finalOverrideMap.set(k, { hex, tag: getTagForHex(hex) });
+      }
+    });
   }
 
-  const usedHexes = new Set<string>(
-    Array.from(explicitColorMap.values()).map((c) => c.hex.toLowerCase())
-  );
+  // 이미 확정된(오버라이드 + 명시 태그) 색상을 중복 방지 집합에 등록
+  const usedHexes = new Set<string>();
+  order.forEach((key) => {
+    const preferred = finalOverrideMap.get(key) || explicitColorMap.get(key);
+    if (preferred) {
+      usedHexes.add(preferred.hex.toLowerCase());
+    }
+  });
 
   let nextPresetIdx = 0;
   const pickNextPreset = (): { hex: string; tag: string } => {
-    // 아직 다른 발표자가 사용하지 않은 프리셋 색상 우선 선택
     for (let i = 0; i < FONT_COLOR_PRESETS.length; i++) {
       const candidate = FONT_COLOR_PRESETS[(nextPresetIdx + i) % FONT_COLOR_PRESETS.length];
       if (!usedHexes.has(candidate.hex.toLowerCase())) {
@@ -452,16 +972,59 @@ export function detectSpeakersAndColors(text: string): SpeakerColorAssignment[] 
     return { hex: fallback.hex, tag: fallback.tag };
   };
 
-  return order.map((key) => {
-    const assigned = explicitColorMap.get(key) || pickNextPreset();
+  const speakers: SpeakerColorAssignment[] = order.map((key) => {
+    const assigned = finalOverrideMap.get(key) || explicitColorMap.get(key) || pickNextPreset();
     return {
       key,
       label: labelMap.get(key) || key,
       colorHex: assigned.hex,
       colorTag: assigned.tag,
-      lineCount: countMap.get(key) || 1,
+      lineCount: countMap.get(key) || 0,
+      isCustom: customSpeakerMap.has(key),
     };
   });
+
+  return { speakers, lineMatches, castHeaderLineIndices };
+}
+
+/**
+ * 대본 전체를 분석하여 발표자(화자) 목록과 각 발표자별 통일 색상을 결정합니다.
+ */
+export function detectSpeakersAndColors(
+  text: string,
+  options?: SpeakerDetectionOptions
+): SpeakerColorAssignment[] {
+  return analyzeScriptSpeakers(text, options).speakers;
+}
+
+/**
+ * 대본 텍스트 전체에서 특정 발표자의 이름을 새 이름으로 일괄 변경합니다.
+ */
+export function renameSpeakerInScript(
+  text: string,
+  oldSpeakerKey: string,
+  newSpeakerLabel: string,
+  options?: SpeakerDetectionOptions
+): string {
+  const cleanNew = cleanSpeakerDisplayLabel(newSpeakerLabel);
+  if (!cleanNew) return text;
+  const targetKey = normalizeSpeakerKey(oldSpeakerKey);
+  const { lineMatches } = analyzeScriptSpeakers(text, options);
+  const rawLines = text.split('\n');
+
+  return rawLines
+    .map((rawLine, idx) => {
+      const matched = lineMatches.get(idx);
+      if (!matched || matched.speakerKey !== targetKey) return rawLine;
+
+      const trimmed = rawLine.trim();
+      const leading = extractLeadingLineColor(trimmed);
+      const colorPrefix = leading.colorTag ? `{${leading.colorTag}} ` : '';
+      const escapedOld = matched.speakerLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const replacedRest = leading.rest.replace(new RegExp(escapedOld, 'i'), cleanNew);
+      return `${colorPrefix}${replacedRest}`;
+    })
+    .join('\n');
 }
 
 /**
@@ -470,50 +1033,82 @@ export function detectSpeakersAndColors(text: string): SpeakerColorAssignment[] 
  */
 export function unifySpeakerColorsInScript(
   text: string,
-  colorOverrides?: Record<string, string>
+  colorOverrides?: Record<string, string>,
+  options?: SpeakerDetectionOptions
 ): string {
-  const speakers = detectSpeakersAndColors(text);
+  const mergedOptions: SpeakerDetectionOptions = {
+    ...options,
+    speakerColors: {
+      ...(options?.speakerColors || {}),
+      ...(colorOverrides || {}),
+    },
+  };
+  const { speakers, lineMatches, castHeaderLineIndices } = analyzeScriptSpeakers(text, mergedOptions);
   if (speakers.length === 0) return text;
 
+  // 모든 출연자가 중복 없는 고유 색상을 갖도록 최종 색상표 구성
   const speakerTagMap = new Map<string, string>();
+  const usedTags = new Set<string>();
+
+  // 1) 사용자 지정 오버라이드 먼저 고정
   speakers.forEach((sp) => {
-    const overrideTag = colorOverrides?.[sp.key];
-    speakerTagMap.set(sp.key, overrideTag || sp.colorTag);
+    const overrideTag = mergedOptions.speakerColors?.[sp.key];
+    if (overrideTag && getHexForTag(overrideTag)) {
+      const canonicalTag = getTagForHex(getHexForTag(overrideTag)!);
+      speakerTagMap.set(sp.key, canonicalTag);
+      usedTags.add(canonicalTag);
+    }
+  });
+
+  // 2) 나머지 출연자는 기존 색상이 다른 출연자와 겹치지 않으면 유지, 겹치면 빈 프리셋 색상 자동 배정
+  speakers.forEach((sp) => {
+    if (speakerTagMap.has(sp.key)) return;
+    if (!usedTags.has(sp.colorTag)) {
+      speakerTagMap.set(sp.key, sp.colorTag);
+      usedTags.add(sp.colorTag);
+      return;
+    }
+    const freePreset = FONT_COLOR_PRESETS.find((p) => !usedTags.has(p.tag));
+    const chosenTag = freePreset ? freePreset.tag : sp.colorTag;
+    speakerTagMap.set(sp.key, chosenTag);
+    usedTags.add(chosenTag);
   });
 
   const rawLines = text.split('\n');
   let activeSpeakerTag: string | undefined;
 
-  const updatedLines = rawLines.map((rawLine) => {
+  const updatedLines = rawLines.map((rawLine, idx) => {
     const trimmed = rawLine.trim();
     if (!trimmed) {
+      return rawLine;
+    }
+
+    if (castHeaderLineIndices.has(idx)) {
       activeSpeakerTag = undefined;
       return rawLine;
     }
 
     const { rest } = extractLeadingLineColor(trimmed);
     const cleanCheck = rest.replace(/\{([^/}]+)\}/g, '').replace(/\{\/[^}]*\}/g, '').trim();
-    if (/^#{1,3}\s+/.test(cleanCheck) || /^\[([^\]]+)\]$/.test(cleanCheck)) {
+    const matched = lineMatches.get(idx);
+
+    if (/^#{1,3}\s+/.test(cleanCheck) || (!matched && /^\[([^\]]+)\]$/.test(cleanCheck))) {
       activeSpeakerTag = undefined;
       return rawLine;
     }
 
-    const parsed = parseSpeakerPrefix(rest);
-    if (parsed) {
-      const key = normalizeSpeakerKey(parsed.speakerLabel);
-      const targetTag = speakerTagMap.get(key);
+    if (matched) {
+      const targetTag = speakerTagMap.get(matched.speakerKey);
       activeSpeakerTag = targetTag;
-
       if (!targetTag) return rawLine;
 
-      // 기존 줄 앞 색상 태그를 제거한 순수 화자+대사 부분에 통일된 {색상} 태그 부여
       const withoutLeadingTag = rest.replace(/^\{([^/}]+)\}\s*/, (match, tag) =>
         FONT_COLOR_MAP[tag.trim().toLowerCase()] ? '' : match
       );
       return `{${targetTag}} ${withoutLeadingTag}`;
     }
 
-    // 발표자 바로 아래 이어지는 연속 대사 줄 (빈 줄 없이 이어진 경우)도 같은 색상으로 통일
+    // 발표자 아래 이어지는 대사 줄도 같은 색상으로 통일
     if (activeSpeakerTag) {
       return `{${activeSpeakerTag}} ${rest}`;
     }
@@ -527,16 +1122,23 @@ export function unifySpeakerColorsInScript(
 /**
  * 대본 텍스트를 문장(Sentence) 단위의 라인 구조, 단어 토큰, 챕터 태그, 폰트 색상, 감지된 발표자 목록으로 파싱
  */
-export function tokenizeScript(text: string): {
+export function tokenizeScript(
+  text: string,
+  options?: SpeakerDetectionOptions
+): {
   tokens: WordToken[];
   lines: ScriptLine[];
   chapters: ChapterMarker[];
   sentenceLines: ScriptLine[];
   speakers: SpeakerColorAssignment[];
 } {
-  const speakers = detectSpeakersAndColors(text);
+  const { speakers, lineMatches, castHeaderLineIndices } = analyzeScriptSpeakers(text, options);
   const autoSpeakerColorMap = new Map<string, string>();
-  speakers.forEach((sp) => autoSpeakerColorMap.set(sp.key, sp.colorHex));
+  const speakerDisplayLabelMap = new Map<string, string>();
+  speakers.forEach((sp) => {
+    autoSpeakerColorMap.set(sp.key, sp.colorHex);
+    speakerDisplayLabelMap.set(sp.key, sp.label);
+  });
 
   const rawLines = text.split('\n');
   const tokens: WordToken[] = [];
@@ -549,14 +1151,17 @@ export function tokenizeScript(text: string): {
   let sentenceCounter = 0;
   let activeContinuationSpeakerColor: string | undefined;
   let pendingSpeakerLabel: string | undefined;
+  let consecutiveBlankLines = 0;
 
-  rawLines.forEach((rawLineText) => {
+  rawLines.forEach((rawLineText, rawIdx) => {
     let workingLine = rawLineText.trim();
 
-    // 빈 줄 처리 (빈 줄을 만나면 이전 화자 이어쓰기 색상 초기화)
+    // 빈 줄 처리 (같은 화자의 다문단 대사가 빈 줄로 나뉘어도 화자 색상을 유지; 단, 빈 줄 2개 이상이면 pending 배지만 초기화)
     if (!workingLine) {
-      activeContinuationSpeakerColor = undefined;
-      pendingSpeakerLabel = undefined;
+      consecutiveBlankLines++;
+      if (consecutiveBlankLines > 1) {
+        pendingSpeakerLabel = undefined;
+      }
       lines.push({
         lineIndex: lineCounter++,
         sentenceIndex: -1,
@@ -565,6 +1170,7 @@ export function tokenizeScript(text: string): {
       });
       return;
     }
+    consecutiveBlankLines = 0;
 
     // 1. 줄 시작 부분에 전체 줄 색상 태그가 있는 경우 확인
     const leadingColor = extractLeadingLineColor(workingLine);
@@ -582,13 +1188,15 @@ export function tokenizeScript(text: string): {
       return;
     }
 
-    // 2. 챕터 태그 감지 (# 1. 도입부, ## 소제목, 또는 단독 [파트명])
+    const matchedSpeaker = lineMatches.get(rawIdx);
+
+    // 2. 챕터 태그 감지 (# 1. 도입부, ## 소제목, 또는 화자가 아닌 단독 [파트명])
     const cleanForChapterCheck = workingLine
       .replace(/\{([^/}]+)\}/g, '')
       .replace(/\{\/[^}]*\}/g, '')
       .trim();
     const isHashTag = /^#{1,3}\s+(.+)/.test(cleanForChapterCheck);
-    const isStandaloneBracketTag = /^\[([^\]]+)\]$/.test(cleanForChapterCheck);
+    const isStandaloneBracketTag = !matchedSpeaker && /^\[([^\]]+)\]$/.test(cleanForChapterCheck);
     let chapterTitle: string | undefined;
 
     if (isHashTag) {
@@ -621,25 +1229,33 @@ export function tokenizeScript(text: string): {
       return;
     }
 
+    // 출연자 목록 헤더 줄("출연자: 김철수, 이영희")은 화자 색상을 물려주지 않음
+    if (castHeaderLineIndices.has(rawIdx)) {
+      activeContinuationSpeakerColor = undefined;
+      pendingSpeakerLabel = undefined;
+    }
+
     // 3. 발표자(화자) 이름 추출 및 같은 발표자 자동 동일 색상 적용
-    // 지원 형식: "[진행자] 안녕하세요...", "{노랑} [출연자A] 반갑습니다...", "진행자: 안녕하세요...", 단독 "진행자:" 헤더
     let lineSpeakerLabel: string | undefined;
     let speakerColor: string | undefined = lineDefaultColor;
 
-    const parsedSpeaker = parseSpeakerPrefix(workingLine);
-    if (parsedSpeaker) {
-      const spKey = normalizeSpeakerKey(parsedSpeaker.speakerLabel);
+    if (matchedSpeaker) {
+      const spKey = matchedSpeaker.speakerKey;
       const unifiedSpeakerHex = autoSpeakerColorMap.get(spKey);
+      const hasUserColorOverride = Boolean(options?.speakerColors?.[spKey]);
 
-      lineSpeakerLabel = parsedSpeaker.speakerLabel;
+      lineSpeakerLabel = speakerDisplayLabelMap.get(spKey) || matchedSpeaker.speakerLabel;
 
-      if (parsedSpeaker.inlineColorHex) {
-        speakerColor = parsedSpeaker.inlineColorHex;
+      if (hasUserColorOverride && unifiedSpeakerHex) {
+        // 사용자가 이 출연자의 색상을 명시적으로 변경한 경우 항상 해당 색상으로 통일
+        lineDefaultColor = unifiedSpeakerHex;
+        speakerColor = unifiedSpeakerHex;
+      } else if (matchedSpeaker.inlineColorHex) {
+        speakerColor = matchedSpeaker.inlineColorHex;
         if (!hasClosingTagInLine) {
           lineDefaultColor = speakerColor;
         }
       } else if (!lineDefaultColor && unifiedSpeakerHex) {
-        // 명시적 색상 태그가 없는 줄이라도 같은 발표자라면 자동으로 동일한 색상 적용!
         lineDefaultColor = unifiedSpeakerHex;
         speakerColor = unifiedSpeakerHex;
       } else if (lineDefaultColor) {
@@ -648,21 +1264,20 @@ export function tokenizeScript(text: string): {
 
       activeContinuationSpeakerColor = speakerColor || unifiedSpeakerHex;
 
-      // 단독 "진행자:" 헤더 줄인 경우 다음 줄 대사에 화자 배지와 색상을 물려줌
-      if (parsedSpeaker.isStandaloneSpeakerHeader) {
-        pendingSpeakerLabel = parsedSpeaker.speakerLabel;
+      // 단독 화자 헤더 줄("[진행자]", "진행자:", "유재석")인 경우 다음 줄 대사에 화자 배지와 색상을 물려줌
+      if (matchedSpeaker.isStandaloneSpeakerHeader) {
+        pendingSpeakerLabel = lineSpeakerLabel;
         return;
       }
 
       pendingSpeakerLabel = undefined;
-      workingLine = parsedSpeaker.restText;
+      workingLine = matchedSpeaker.restText;
     } else {
       if (pendingSpeakerLabel) {
         lineSpeakerLabel = pendingSpeakerLabel;
         pendingSpeakerLabel = undefined;
       }
       if (!lineDefaultColor && activeContinuationSpeakerColor) {
-        // 발표자 줄 바로 아래에 빈 줄 없이 이어지는 같은 발표자의 대사도 동일 색상 자동 상속
         lineDefaultColor = activeContinuationSpeakerColor;
         speakerColor = activeContinuationSpeakerColor;
       }

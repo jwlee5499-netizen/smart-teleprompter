@@ -115,6 +115,74 @@ const DOCX_SKIP_NODES = new Set([
   'bookmarkEnd',
 ]);
 
+const TABLE_HEADER_WORDS = new Set([
+  '출연', '출연자', '출연진', '화자', '발표자', '진행', '구분', '역할', '인물', '이름',
+  '대사', '내용', '멘트', '대본', '스크립트', '비고', '시간', '순서', '번호', 'no', 'no.', 'scene', '화면', '자막',
+]);
+
+function isShortTableSpeakerCell(cellText: string): boolean {
+  const t = cellText.trim();
+  if (!t || t.length > 18) return false;
+  if (/[.?!,;]/.test(t)) return false;
+  if (/^\d+(?:[:.\-]\d+)*$/.test(t)) return false;
+  if (TABLE_HEADER_WORDS.has(t.toLowerCase())) return false;
+  return true;
+}
+
+function isTableIndexOrTimeCell(cellText: string): boolean {
+  const t = cellText.trim();
+  return /^(?:#?\d{1,3}\.?|\d{1,2}:\d{2}(?::\d{2})?(?:\s*[~\-]\s*\d{1,2}:\d{2})?|s#\d+|cut\s*\d+|#\d+)$/i.test(t);
+}
+
+function formatTableRowCells(cellParagraphs: string[][]): string[] {
+  const nonEmptyCells = cellParagraphs
+    .map((ps) => ps.map((p) => p.trim()).filter(Boolean))
+    .filter((ps) => ps.length > 0);
+  if (nonEmptyCells.length === 0) return [];
+
+  // 표 헤더 행(예: [출연자 | 대사] 또는 [번호 | 출연자 | 내용])은 불필요한 메타 헤더이므로 그대로 유지하되 화자 오인 방지
+  const allHeaders = nonEmptyCells.every(
+    (ps) => ps.length === 1 && TABLE_HEADER_WORDS.has(ps[0].toLowerCase())
+  );
+  if (allHeaders) {
+    return [];
+  }
+
+  // 패턴 1: [출연자 | 대사] (2열 이상, 첫 열이 짧은 화자명이고 두 번째 열이 대사)
+  if (
+    nonEmptyCells.length >= 2 &&
+    nonEmptyCells[0].length === 1 &&
+    isShortTableSpeakerCell(nonEmptyCells[0][0])
+  ) {
+    const speaker = nonEmptyCells[0][0].replace(/[:：]+$/, '').trim();
+    const firstLine = nonEmptyCells[1][0];
+    const restLines = [
+      ...nonEmptyCells[1].slice(1),
+      ...nonEmptyCells.slice(2).flat(),
+    ];
+    return [`${speaker}: ${firstLine}`, ...restLines];
+  }
+
+  // 패턴 2: [순번/시간 | 출연자 | 대사] (3열 이상)
+  if (
+    nonEmptyCells.length >= 3 &&
+    nonEmptyCells[0].length === 1 &&
+    isTableIndexOrTimeCell(nonEmptyCells[0][0]) &&
+    nonEmptyCells[1].length === 1 &&
+    isShortTableSpeakerCell(nonEmptyCells[1][0])
+  ) {
+    const speaker = nonEmptyCells[1][0].replace(/[:：]+$/, '').trim();
+    const firstLine = nonEmptyCells[2][0];
+    const restLines = [
+      ...nonEmptyCells[2].slice(1),
+      ...nonEmptyCells.slice(3).flat(),
+    ];
+    return [`${speaker}: ${firstLine}`, ...restLines];
+  }
+
+  return nonEmptyCells.flat();
+}
+
 function extractParagraphsFromDocxXml(xmlText: string): string {
   if (typeof DOMParser !== 'undefined') {
     const parser = new DOMParser();
@@ -122,7 +190,6 @@ function extractParagraphsFromDocxXml(xmlText: string): string {
     const parseError = doc.getElementsByTagName('parsererror');
     if (parseError.length === 0) {
       const paragraphs: string[] = [];
-      const allElements = doc.getElementsByTagName('*');
 
       const collectInlineFromContainer = (node: Element, parts: string[]) => {
         for (let i = 0; i < node.childNodes.length; i++) {
@@ -146,12 +213,65 @@ function extractParagraphsFromDocxXml(xmlText: string): string {
         }
       };
 
-      for (let i = 0; i < allElements.length; i++) {
-        const el = allElements[i];
-        if (el.localName === 'p') {
-          const parts: string[] = [];
-          collectInlineFromContainer(el, parts);
-          paragraphs.push(parts.join(''));
+      const extractParagraphText = (pEl: Element): string => {
+        const parts: string[] = [];
+        collectInlineFromContainer(pEl, parts);
+        return parts.join('');
+      };
+
+      const walkBlockContainer = (container: Element) => {
+        for (let i = 0; i < container.childNodes.length; i++) {
+          const child = container.childNodes[i];
+          if (child.nodeType !== 1) continue;
+          const el = child as Element;
+          const local = el.localName;
+
+          if (local === 'p') {
+            paragraphs.push(extractParagraphText(el));
+          } else if (local === 'tbl') {
+            // 표(Table) 행 단위로 출연자 열과 대사 열을 인식하여 추출
+            for (let r = 0; r < el.childNodes.length; r++) {
+              const rNode = el.childNodes[r];
+              if (rNode.nodeType !== 1 || (rNode as Element).localName !== 'tr') continue;
+              const rowEl = rNode as Element;
+              const rowCells: string[][] = [];
+              for (let c = 0; c < rowEl.childNodes.length; c++) {
+                const cNode = rowEl.childNodes[c];
+                if (cNode.nodeType !== 1 || (cNode as Element).localName !== 'tc') continue;
+                const cellEl = cNode as Element;
+                const cellParas: string[] = [];
+                const cellPs = cellEl.getElementsByTagName('*');
+                for (let k = 0; k < cellPs.length; k++) {
+                  if (cellPs[k].localName === 'p') {
+                    cellParas.push(extractParagraphText(cellPs[k]));
+                  }
+                }
+                rowCells.push(cellParas);
+              }
+              paragraphs.push(...formatTableRowCells(rowCells));
+            }
+          } else if (!DOCX_SKIP_NODES.has(local)) {
+            walkBlockContainer(el);
+          }
+        }
+      };
+
+      const bodyElements = doc.getElementsByTagName('*');
+      let bodyEl: Element | null = null;
+      for (let i = 0; i < bodyElements.length; i++) {
+        if (bodyElements[i].localName === 'body') {
+          bodyEl = bodyElements[i];
+          break;
+        }
+      }
+
+      if (bodyEl) {
+        walkBlockContainer(bodyEl);
+      } else {
+        for (let i = 0; i < bodyElements.length; i++) {
+          if (bodyElements[i].localName === 'p') {
+            paragraphs.push(extractParagraphText(bodyElements[i]));
+          }
         }
       }
 
@@ -246,15 +366,18 @@ function extractParagraphsFromHwpxSectionXml(xmlText: string): string {
     const parseError = doc.getElementsByTagName('parsererror');
     if (parseError.length === 0) {
       const paragraphs: string[] = [];
-      const allElements = doc.getElementsByTagName('*');
 
-      const collectRunText = (node: Element, parts: string[]) => {
+      const collectRunText = (node: Element, parts: string[], nestedTables?: Element[]) => {
         for (let i = 0; i < node.childNodes.length; i++) {
           const child = node.childNodes[i];
           if (child.nodeType !== 1) continue;
           const el = child as Element;
           const local = el.localName;
 
+          if (local === 'tbl') {
+            if (nestedTables) nestedTables.push(el);
+            continue;
+          }
           if (HWPX_SKIP_NODES.has(local)) {
             continue;
           }
@@ -276,17 +399,70 @@ function extractParagraphsFromHwpxSectionXml(xmlText: string): string {
           } else if (local === 'tab' || local === 'fwSpace' || local === 'nbSpace') {
             parts.push(' ');
           } else {
-            collectRunText(el, parts);
+            collectRunText(el, parts, nestedTables);
           }
         }
       };
 
-      for (let i = 0; i < allElements.length; i++) {
-        const el = allElements[i];
-        if (el.localName === 'p') {
+      const extractTableLines = (tblEl: Element): string[] => {
+        const lines: string[] = [];
+        for (let r = 0; r < tblEl.childNodes.length; r++) {
+          const rNode = tblEl.childNodes[r];
+          if (rNode.nodeType !== 1 || (rNode as Element).localName !== 'tr') continue;
+          const rowEl = rNode as Element;
+          const rowCells: string[][] = [];
+          for (let c = 0; c < rowEl.childNodes.length; c++) {
+            const cNode = rowEl.childNodes[c];
+            if (cNode.nodeType !== 1 || (cNode as Element).localName !== 'tc') continue;
+            const cellEl = cNode as Element;
+            const cellParas: string[] = [];
+            const descendants = cellEl.getElementsByTagName('*');
+            for (let k = 0; k < descendants.length; k++) {
+              if (descendants[k].localName === 'p') {
+                const parts: string[] = [];
+                collectRunText(descendants[k], parts);
+                const text = parts.join('').trim();
+                if (text) cellParas.push(text);
+              }
+            }
+            rowCells.push(cellParas);
+          }
+          lines.push(...formatTableRowCells(rowCells));
+        }
+        return lines;
+      };
+
+      const root = doc.documentElement;
+      const topParagraphs: Element[] = [];
+      for (let i = 0; i < root.childNodes.length; i++) {
+        const child = root.childNodes[i];
+        if (child.nodeType === 1 && (child as Element).localName === 'p') {
+          topParagraphs.push(child as Element);
+        }
+      }
+
+      if (topParagraphs.length > 0) {
+        for (const pEl of topParagraphs) {
           const parts: string[] = [];
-          collectRunText(el, parts);
-          paragraphs.push(parts.join(''));
+          const nestedTables: Element[] = [];
+          collectRunText(pEl, parts, nestedTables);
+          const ownText = parts.join('');
+          if (ownText.trim() || nestedTables.length === 0) {
+            paragraphs.push(ownText);
+          }
+          for (const tbl of nestedTables) {
+            paragraphs.push(...extractTableLines(tbl));
+          }
+        }
+      } else {
+        const allElements = doc.getElementsByTagName('*');
+        for (let i = 0; i < allElements.length; i++) {
+          const el = allElements[i];
+          if (el.localName === 'p') {
+            const parts: string[] = [];
+            collectRunText(el, parts);
+            paragraphs.push(parts.join(''));
+          }
         }
       }
 

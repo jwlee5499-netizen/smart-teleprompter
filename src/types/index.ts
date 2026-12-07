@@ -3,6 +3,12 @@ export interface Script {
   title: string;
   content: string;
   updatedAt: number;
+  /** 사용자가 직접 추가한 발표자(출연자) 이름 목록 */
+  customSpeakers?: string[];
+  /** 사용자가 제외한 오감지 발표자 키 목록 */
+  excludedSpeakers?: string[];
+  /** 발표자(key)별 사용자 지정 색상 태그 오버라이드 */
+  speakerColors?: Record<string, string>;
 }
 
 export type ThemeType = 'dark-white' | 'dark-yellow' | 'dark-green' | 'light';

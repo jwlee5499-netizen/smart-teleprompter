@@ -146,8 +146,17 @@ export function App() {
 
   // Tokenize active script into tokens, lines, chapters, and readable sentenceLines
   const { tokens, lines, chapters, sentenceLines } = useMemo(() => {
-    return tokenizeScript(activeScript?.content || '');
-  }, [activeScript?.content]);
+    return tokenizeScript(activeScript?.content || '', {
+      customSpeakers: activeScript?.customSpeakers,
+      excludedSpeakers: activeScript?.excludedSpeakers,
+      speakerColors: activeScript?.speakerColors,
+    });
+  }, [
+    activeScript?.content,
+    activeScript?.customSpeakers,
+    activeScript?.excludedSpeakers,
+    activeScript?.speakerColors,
+  ]);
 
   // Helper: read current active sentence index directly from tokenIndexRef (zero React re-render overhead)
   const getCurrentSentenceIndex = useCallback(() => {

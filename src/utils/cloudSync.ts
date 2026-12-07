@@ -68,6 +68,11 @@ export function mergeScripts(localScripts: Script[], incomingScripts: Script[]):
       title: typeof incoming.title === 'string' && incoming.title.trim() ? incoming.title : '제목 없음',
       content: incoming.content,
       updatedAt: typeof incoming.updatedAt === 'number' ? incoming.updatedAt : Date.now(),
+      ...(Array.isArray(incoming.customSpeakers) ? { customSpeakers: incoming.customSpeakers } : {}),
+      ...(Array.isArray(incoming.excludedSpeakers) ? { excludedSpeakers: incoming.excludedSpeakers } : {}),
+      ...(incoming.speakerColors && typeof incoming.speakerColors === 'object'
+        ? { speakerColors: incoming.speakerColors }
+        : {}),
     };
 
     const existing = byId.get(normalized.id);
@@ -163,6 +168,9 @@ function sanitizeScriptArray(items: unknown[]): Script[] {
       title: typeof s.title === 'string' && s.title.trim() ? s.title : `불러온 대본 ${idx + 1}`,
       content: s.content,
       updatedAt: typeof s.updatedAt === 'number' ? s.updatedAt : Date.now(),
+      ...(Array.isArray(s.customSpeakers) ? { customSpeakers: s.customSpeakers.filter((x): x is string => typeof x === 'string') } : {}),
+      ...(Array.isArray(s.excludedSpeakers) ? { excludedSpeakers: s.excludedSpeakers.filter((x): x is string => typeof x === 'string') } : {}),
+      ...(s.speakerColors && typeof s.speakerColors === 'object' ? { speakerColors: s.speakerColors } : {}),
     });
   });
   return result;

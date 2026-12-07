@@ -1,10 +1,13 @@
-import React, { useRef, useState, useMemo } from 'react';
+import React, { useRef, useState, useMemo, useEffect } from 'react';
 import { Script, PrompterSettings, CloudSyncConfig, PrompterBackupPayload } from '../types';
 import {
   FONT_COLOR_PRESETS,
   FONT_COLOR_MAP,
   tokenizeScript,
   unifySpeakerColorsInScript,
+  renameSpeakerInScript,
+  normalizeSpeakerKey,
+  SpeakerDetectionOptions,
 } from '../utils/speechRecognition';
 import { parseBackupJson } from '../utils/cloudSync';
 import { extractTextFromDocumentFile } from '../utils/documentParser';
@@ -29,6 +32,11 @@ import {
   Link2,
   RefreshCw,
   Users,
+  UserPlus,
+  Pencil,
+  X,
+  Check,
+  RotateCcw,
 } from 'lucide-react';
 
 interface EditorViewProps {
@@ -75,7 +83,30 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
 
+  // 출연자(발표자) 추가 / 이름 변경 / 색상 선택 UI 상태
+  const [isAddingSpeaker, setIsAddingSpeaker] = useState<boolean>(false);
+  const [newSpeakerName, setNewSpeakerName] = useState<string>('');
+  const [newSpeakerColorTag, setNewSpeakerColorTag] = useState<string>('노랑');
+  const [editingSpeakerKey, setEditingSpeakerKey] = useState<string | null>(null);
+  const [editingSpeakerName, setEditingSpeakerName] = useState<string>('');
+
   const activeScript = scripts.find((s) => s.id === currentScriptId) || scripts[0];
+
+  useEffect(() => {
+    setIsAddingSpeaker(false);
+    setNewSpeakerName('');
+    setEditingSpeakerKey(null);
+    setEditingSpeakerName('');
+  }, [activeScript?.id]);
+
+  const speakerOptions: SpeakerDetectionOptions = useMemo(
+    () => ({
+      customSpeakers: activeScript?.customSpeakers,
+      excludedSpeakers: activeScript?.excludedSpeakers,
+      speakerColors: activeScript?.speakerColors,
+    }),
+    [activeScript?.customSpeakers, activeScript?.excludedSpeakers, activeScript?.speakerColors]
+  );
 
   const filteredScripts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -101,8 +132,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   // 실시간 컬러 미리보기용 파싱 (줄 전체 색상 + 부분 드래그 인라인 색상 + 화자 배지 모두 완벽 반영)
   const parsedPreview = useMemo(() => {
-    return tokenizeScript(activeScript?.content || '');
-  }, [activeScript?.content]);
+    return tokenizeScript(activeScript?.content || '', speakerOptions);
+  }, [activeScript?.content, speakerOptions]);
 
   // Calculate estimated speaking time (approx. 320 Korean characters per minute, excluding color tags)
   const spokenTextForCount = (activeScript?.content || '')
@@ -187,52 +218,233 @@ export const EditorView: React.FC<EditorViewProps> = ({
     });
   };
 
-  // 대본 전체에서 같은 발표자의 색상을 하나로 자동 통일
+  // 사용되지 않은 다음 추천 색상 태그 계산
+  const pickNextUnusedColorTag = (): string => {
+    const used = new Set(parsedPreview.speakers.map((s) => s.colorTag));
+    const free = FONT_COLOR_PRESETS.find((p) => !used.has(p.tag));
+    return free ? free.tag : FONT_COLOR_PRESETS[parsedPreview.speakers.length % FONT_COLOR_PRESETS.length].tag;
+  };
+
+  // 대본 전체에서 출연자 인원을 확인하고 같은 발표자의 색상을 중복 없이 하나로 자동 통일
   const handleUnifyAllSpeakerColors = () => {
     if (!activeScript) return;
     if (parsedPreview.speakers.length === 0) {
       onNotifyError(
-        '대본에서 발표자 표시를 찾지 못했습니다. "[진행자] 대사" 또는 "진행자: 대사" 형식으로 입력해 주세요.'
+        '대본에서 출연자(발표자)를 찾지 못했습니다. 아래 [+ 출연자 추가] 버튼으로 이름을 직접 등록하거나 "진행자: 대사" 형식을 사용해 주세요.'
       );
       return;
     }
-    const unified = unifySpeakerColorsInScript(activeScript.content);
-    onUpdateScript(activeScript.id, { content: unified });
+
+    // 중복 없는 고유 색상표 재계산
+    const nextSpeakerColors: Record<string, string> = {};
+    const usedTags = new Set<string>();
+    parsedPreview.speakers.forEach((sp) => {
+      if (!usedTags.has(sp.colorTag)) {
+        nextSpeakerColors[sp.key] = sp.colorTag;
+        usedTags.add(sp.colorTag);
+      } else {
+        const free = FONT_COLOR_PRESETS.find((p) => !usedTags.has(p.tag));
+        const tag = free ? free.tag : sp.colorTag;
+        nextSpeakerColors[sp.key] = tag;
+        usedTags.add(tag);
+      }
+    });
+
+    const unified = unifySpeakerColorsInScript(
+      activeScript.content,
+      nextSpeakerColors,
+      speakerOptions
+    );
+    onUpdateScript(activeScript.id, {
+      content: unified,
+      speakerColors: nextSpeakerColors,
+    });
     if (onNotifySuccess) {
       onNotifySuccess(
-        `발표자 ${parsedPreview.speakers.length}명(${parsedPreview.speakers
+        `출연자 ${parsedPreview.speakers.length}명(${parsedPreview.speakers
           .map((s) => s.label)
-          .join(', ')})의 색상을 동일하게 통일했습니다!`
+          .join(', ')})을 인식하고 색상을 중복 없이 맞췄습니다!`
       );
     }
   };
 
-  // 특정 발표자의 색상을 다음 프리셋 색상으로 변경하고 대본 전체의 해당 발표자 대사에 일괄 반영
-  // (다른 발표자가 이미 사용 중인 색상은 자동으로 건너뛰어 발표자 간 색상 충돌 방지)
-  const handleCycleSpeakerColor = (speakerKey: string, speakerLabel: string, currentTag: string) => {
-    if (!activeScript) return;
-    const currentIdx = FONT_COLOR_PRESETS.findIndex((p) => p.tag === currentTag);
-    const usedByOthers = new Set(
-      parsedPreview.speakers
-        .filter((s) => s.key !== speakerKey)
-        .map((s) => s.colorTag)
-    );
+  // 출연자 추가 패널 열기
+  const handleOpenAddSpeaker = () => {
+    setEditingSpeakerKey(null);
+    setNewSpeakerName('');
+    setNewSpeakerColorTag(pickNextUnusedColorTag());
+    setIsAddingSpeaker(true);
+  };
 
-    let nextPreset = FONT_COLOR_PRESETS[(currentIdx + 1) % FONT_COLOR_PRESETS.length];
-    for (let offset = 1; offset <= FONT_COLOR_PRESETS.length; offset++) {
-      const candidate = FONT_COLOR_PRESETS[(currentIdx + offset) % FONT_COLOR_PRESETS.length];
-      if (!usedByOthers.has(candidate.tag)) {
-        nextPreset = candidate;
-        break;
-      }
+  // 새 출연자(발표자) 수동 추가
+  const handleConfirmAddSpeaker = () => {
+    if (!activeScript) return;
+    const cleanName = newSpeakerName.trim().replace(/\s+/g, ' ');
+    const key = normalizeSpeakerKey(cleanName);
+    if (!cleanName || !key) {
+      onNotifyError('추가할 출연자 이름을 입력해 주세요.');
+      return;
     }
 
-    const unified = unifySpeakerColorsInScript(activeScript.content, {
-      [speakerKey]: nextPreset.tag,
+    const prevCustom = activeScript.customSpeakers || [];
+    const nextCustom = prevCustom.some((n) => normalizeSpeakerKey(n) === key)
+      ? prevCustom
+      : [...prevCustom, cleanName];
+    const nextExcluded = (activeScript.excludedSpeakers || []).filter(
+      (k) => normalizeSpeakerKey(k) !== key
+    );
+    const nextColors = {
+      ...(activeScript.speakerColors || {}),
+      [key]: newSpeakerColorTag,
+    };
+
+    const nextOptions: SpeakerDetectionOptions = {
+      customSpeakers: nextCustom,
+      excludedSpeakers: nextExcluded,
+      speakerColors: nextColors,
+    };
+    const unified = unifySpeakerColorsInScript(activeScript.content, nextColors, nextOptions);
+
+    onUpdateScript(activeScript.id, {
+      content: unified,
+      customSpeakers: nextCustom,
+      excludedSpeakers: nextExcluded,
+      speakerColors: nextColors,
     });
-    onUpdateScript(activeScript.id, { content: unified });
+
+    setIsAddingSpeaker(false);
+    setNewSpeakerName('');
     if (onNotifySuccess) {
-      onNotifySuccess(`'${speakerLabel}' 발표자의 모든 대사를 '${nextPreset.tag}' 색상으로 통일했습니다.`);
+      onNotifySuccess(`'${cleanName}' 출연자를 추가하고 '${newSpeakerColorTag}' 색상으로 설정했습니다.`);
+    }
+  };
+
+  // 출연자 칩 클릭 시 인라인 편집 패널 열기/닫기
+  const handleSelectSpeakerForEdit = (speakerKey: string, speakerLabel: string) => {
+    setIsAddingSpeaker(false);
+    if (editingSpeakerKey === speakerKey) {
+      setEditingSpeakerKey(null);
+      setEditingSpeakerName('');
+    } else {
+      setEditingSpeakerKey(speakerKey);
+      setEditingSpeakerName(speakerLabel);
+    }
+  };
+
+  // 선택한 출연자의 색상을 원하는 색상으로 즉시 변경
+  const handleSetSpeakerColor = (speakerKey: string, speakerLabel: string, colorTag: string) => {
+    if (!activeScript) return;
+    const nextColors = {
+      ...(activeScript.speakerColors || {}),
+      [speakerKey]: colorTag,
+    };
+    const nextOptions: SpeakerDetectionOptions = {
+      ...speakerOptions,
+      speakerColors: nextColors,
+    };
+    const unified = unifySpeakerColorsInScript(activeScript.content, nextColors, nextOptions);
+    onUpdateScript(activeScript.id, {
+      content: unified,
+      speakerColors: nextColors,
+    });
+    if (onNotifySuccess) {
+      onNotifySuccess(`'${speakerLabel}' 출연자의 모든 대사를 '${colorTag}' 색상으로 변경했습니다.`);
+    }
+  };
+
+  // 선택한 출연자의 이름을 대본 전체와 함께 일괄 변경
+  const handleRenameSpeaker = (oldKey: string, oldLabel: string) => {
+    if (!activeScript) return;
+    const cleanNew = editingSpeakerName.trim().replace(/\s+/g, ' ');
+    const newKey = normalizeSpeakerKey(cleanNew);
+    if (!cleanNew || !newKey) {
+      onNotifyError('변경할 출연자 이름을 입력해 주세요.');
+      return;
+    }
+    if (cleanNew === oldLabel) {
+      setEditingSpeakerKey(null);
+      return;
+    }
+
+    const currentSpeaker = parsedPreview.speakers.find((s) => s.key === oldKey);
+    const preservedColorTag =
+      activeScript.speakerColors?.[oldKey] || currentSpeaker?.colorTag || pickNextUnusedColorTag();
+
+    const renamedContent = renameSpeakerInScript(activeScript.content, oldKey, cleanNew, speakerOptions);
+
+    const prevCustom = (activeScript.customSpeakers || []).filter(
+      (n) => normalizeSpeakerKey(n) !== oldKey && normalizeSpeakerKey(n) !== newKey
+    );
+    const nextCustom = [...prevCustom, cleanNew];
+    const nextExcluded = (activeScript.excludedSpeakers || []).filter(
+      (k) => normalizeSpeakerKey(k) !== newKey
+    );
+    const nextColors: Record<string, string> = { ...(activeScript.speakerColors || {}) };
+    delete nextColors[oldKey];
+    nextColors[newKey] = preservedColorTag;
+
+    const nextOptions: SpeakerDetectionOptions = {
+      customSpeakers: nextCustom,
+      excludedSpeakers: nextExcluded,
+      speakerColors: nextColors,
+    };
+    const unified = unifySpeakerColorsInScript(renamedContent, nextColors, nextOptions);
+
+    onUpdateScript(activeScript.id, {
+      content: unified,
+      customSpeakers: nextCustom,
+      excludedSpeakers: nextExcluded,
+      speakerColors: nextColors,
+    });
+
+    setEditingSpeakerKey(newKey);
+    setEditingSpeakerName(cleanNew);
+    if (onNotifySuccess) {
+      onNotifySuccess(`출연자 이름을 '${oldLabel}' → '${cleanNew}'(으)로 변경했습니다.`);
+    }
+  };
+
+  // 오감지되거나 불필요한 출연자 제외/삭제
+  const handleRemoveSpeaker = (speakerKey: string, speakerLabel: string) => {
+    if (!activeScript) return;
+    const prevCustom = activeScript.customSpeakers || [];
+    const target = parsedPreview.speakers.find((s) => s.key === speakerKey);
+    const isCustomSpeaker = prevCustom.some((n) => normalizeSpeakerKey(n) === speakerKey);
+    const isUnusedCustomOnly = isCustomSpeaker && (target?.lineCount || 0) === 0;
+
+    // 대본에 매칭된 줄이 있는 커스텀 출연자는 customSpeakers를 유지한 채 excludedSpeakers에만 넣어
+    // 사용자가 [제외 복원]을 누르면 즉시 원래대로 복원되도록 보장
+    const nextCustom = isUnusedCustomOnly
+      ? prevCustom.filter((n) => normalizeSpeakerKey(n) !== speakerKey)
+      : prevCustom;
+    const prevExcluded = activeScript.excludedSpeakers || [];
+    const nextExcluded =
+      isUnusedCustomOnly || prevExcluded.includes(speakerKey)
+        ? prevExcluded
+        : [...prevExcluded, speakerKey];
+    const nextColors = { ...(activeScript.speakerColors || {}) };
+    if (isUnusedCustomOnly) {
+      delete nextColors[speakerKey];
+    }
+
+    onUpdateScript(activeScript.id, {
+      customSpeakers: nextCustom,
+      excludedSpeakers: nextExcluded,
+      speakerColors: nextColors,
+    });
+    setEditingSpeakerKey(null);
+    setEditingSpeakerName('');
+    if (onNotifySuccess) {
+      onNotifySuccess(`'${speakerLabel}' 항목을 출연자 목록에서 제외했습니다.`);
+    }
+  };
+
+  // 제외한 출연자 목록 초기화
+  const handleResetExcludedSpeakers = () => {
+    if (!activeScript) return;
+    onUpdateScript(activeScript.id, { excludedSpeakers: [] });
+    if (onNotifySuccess) {
+      onNotifySuccess('제외했던 출연자 항목을 다시 복원했습니다.');
     }
   };
 
@@ -629,10 +841,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
                   type="button"
                   onClick={handleUnifyAllSpeakerColors}
                   className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/50 text-amber-200 text-xs font-semibold transition-all whitespace-nowrap"
-                  title="대본 전체에서 같은 발표자([진행자], 진행자: 등)의 모든 대사를 같은 색상 태그로 자동 통일합니다"
+                  title="대본 전체의 출연자 인원을 확인하고 같은 출연자의 모든 대사 색상을 중복 없이 맞춥니다"
                 >
                   <Users className="w-3.5 h-3.5 text-amber-400" />
-                  <span>발표자 색상 자동 통일</span>
+                  <span>출연자 색상 맞추기</span>
                 </button>
 
                 <button
@@ -651,36 +863,217 @@ export const EditorView: React.FC<EditorViewProps> = ({
               </div>
             </div>
 
-            {/* 자동 감지된 발표자별 통일 색상 바 (발표자 칩 클릭 시 해당 발표자 전체 색상 즉시 변경) */}
-            {parsedPreview.speakers.length > 0 && (
-              <div className="pt-2 border-t border-gray-800/80 flex flex-wrap items-center gap-2">
+            {/* 감지된 출연자(발표자) 관리 바: 자동 인원 인식 + 직접 추가 + 이름/색상 변경 + 제외 */}
+            <div className="pt-2 border-t border-gray-800/80 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[11px] font-semibold text-gray-400 flex items-center gap-1">
                   <Users className="w-3.5 h-3.5 text-blue-400" />
-                  <span>감지된 발표자 ({parsedPreview.speakers.length}명 · 클릭해 색상 변경):</span>
+                  <span>
+                    {parsedPreview.speakers.length > 0
+                      ? `감지된 출연자 (${parsedPreview.speakers.length}명 · 클릭해 이름/색상 변경):`
+                      : '감지된 출연자 없음 (직접 추가 가능):'}
+                  </span>
                 </span>
-                {parsedPreview.speakers.map((sp) => (
+
+                {parsedPreview.speakers.map((sp) => {
+                  const isSelected = editingSpeakerKey === sp.key;
+                  return (
+                    <button
+                      key={sp.key}
+                      type="button"
+                      onClick={() => handleSelectSpeakerForEdit(sp.key, sp.label)}
+                      className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold transition-all hover:brightness-125 active:scale-95 ${
+                        isSelected ? 'ring-2 ring-white/80 brightness-125' : ''
+                      }`}
+                      style={{
+                        color: sp.colorHex,
+                        borderColor: isSelected ? sp.colorHex : `${sp.colorHex}66`,
+                        backgroundColor: isSelected ? `${sp.colorHex}30` : `${sp.colorHex}18`,
+                      }}
+                      title={`클릭하여 '${sp.label}' 출연자의 이름·색상을 변경하거나 제외합니다`}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full flex-shrink-0"
+                        style={{ backgroundColor: sp.colorHex }}
+                      />
+                      <span>{sp.label}</span>
+                      <span className="text-[10px] opacity-75">({sp.lineCount})</span>
+                      <Pencil className="w-2.5 h-2.5 opacity-60" />
+                    </button>
+                  );
+                })}
+
+                <button
+                  type="button"
+                  onClick={handleOpenAddSpeaker}
+                  className="flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-dashed border-blue-500/60 bg-blue-950/30 hover:bg-blue-900/40 text-blue-300 text-xs font-semibold transition-all"
+                  title="자동으로 인식되지 않은 출연자 이름을 직접 추가합니다"
+                >
+                  <UserPlus className="w-3 h-3" />
+                  <span>출연자 추가</span>
+                </button>
+
+                {(activeScript?.excludedSpeakers?.length || 0) > 0 && (
                   <button
-                    key={sp.key}
                     type="button"
-                    onClick={() => handleCycleSpeakerColor(sp.key, sp.label, sp.colorTag)}
-                    className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-semibold transition-all hover:brightness-125 active:scale-95"
-                    style={{
-                      color: sp.colorHex,
-                      borderColor: `${sp.colorHex}66`,
-                      backgroundColor: `${sp.colorHex}18`,
-                    }}
-                    title={`클릭하면 대본 전체에서 '${sp.label}' 발표자의 모든 대사 색상을 변경합니다`}
+                    onClick={handleResetExcludedSpeakers}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded-full border border-gray-700 bg-gray-800/70 hover:bg-gray-700 text-[11px] text-gray-300 transition-colors"
+                    title="제외했던 출연자 항목을 다시 자동 인식에 포함합니다"
                   >
-                    <span
-                      className="w-2 h-2 rounded-full flex-shrink-0"
-                      style={{ backgroundColor: sp.colorHex }}
-                    />
-                    <span>{sp.label}</span>
-                    <span className="text-[10px] opacity-75">({sp.lineCount})</span>
+                    <RotateCcw className="w-3 h-3" />
+                    <span>제외 복원 ({activeScript?.excludedSpeakers?.length})</span>
                   </button>
-                ))}
+                )}
               </div>
-            )}
+
+              {/* 새 출연자 추가 인라인 폼 */}
+              {isAddingSpeaker && (
+                <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-[#0e1017] border border-blue-500/40">
+                  <span className="text-xs font-semibold text-blue-300 flex items-center gap-1">
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>새 출연자:</span>
+                  </span>
+                  <input
+                    type="text"
+                    value={newSpeakerName}
+                    onChange={(e) => setNewSpeakerName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleConfirmAddSpeaker();
+                      if (e.key === 'Escape') setIsAddingSpeaker(false);
+                    }}
+                    placeholder="출연자 이름 입력 (예: 김철수, 진행자)"
+                    autoFocus
+                    className="px-2.5 py-1 bg-[#161822] border border-gray-700 rounded-lg text-xs text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 select-text w-52"
+                  />
+                  <div className="flex items-center gap-1">
+                    {FONT_COLOR_PRESETS.map((preset) => (
+                      <button
+                        key={`add-col-${preset.tag}`}
+                        type="button"
+                        onClick={() => setNewSpeakerColorTag(preset.tag)}
+                        className={`w-5 h-5 rounded-full transition-transform flex items-center justify-center ${
+                          newSpeakerColorTag === preset.tag
+                            ? 'ring-2 ring-white scale-110'
+                            : 'opacity-70 hover:opacity-100'
+                        }`}
+                        style={{ backgroundColor: preset.hex }}
+                        title={preset.label}
+                      >
+                        {newSpeakerColorTag === preset.tag && (
+                          <Check className="w-3 h-3 text-black stroke-[3]" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleConfirmAddSpeaker}
+                    className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors"
+                  >
+                    추가
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsAddingSpeaker(false)}
+                    className="p-1 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
+                    title="취소"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* 선택된 출연자 이름 변경 / 색상 직접 지정 / 제외 인라인 패널 */}
+              {editingSpeakerKey &&
+                (() => {
+                  const targetSpeaker = parsedPreview.speakers.find((s) => s.key === editingSpeakerKey);
+                  if (!targetSpeaker) return null;
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 p-2.5 rounded-xl bg-[#0e1017] border border-gray-700/80">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-semibold text-gray-300 flex items-center gap-1">
+                          <Pencil className="w-3 h-3 text-amber-400" />
+                          <span>이름 변경:</span>
+                        </span>
+                        <input
+                          type="text"
+                          value={editingSpeakerName}
+                          onChange={(e) => setEditingSpeakerName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              handleRenameSpeaker(targetSpeaker.key, targetSpeaker.label);
+                            }
+                            if (e.key === 'Escape') {
+                              setEditingSpeakerKey(null);
+                            }
+                          }}
+                          className="px-2.5 py-1 bg-[#161822] border border-gray-700 rounded-lg text-xs text-white focus:outline-none focus:border-amber-400 select-text w-40"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleRenameSpeaker(targetSpeaker.key, targetSpeaker.label)}
+                          className="px-2.5 py-1 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 border border-amber-500/50 text-amber-200 text-xs font-semibold transition-colors"
+                        >
+                          이름 적용
+                        </button>
+
+                        <span className="text-gray-700 mx-0.5">|</span>
+
+                        <span className="text-xs text-gray-400">색상:</span>
+                        <div className="flex items-center gap-1">
+                          {FONT_COLOR_PRESETS.map((preset) => {
+                            const isCurrent = targetSpeaker.colorTag === preset.tag;
+                            return (
+                              <button
+                                key={`edit-col-${preset.tag}`}
+                                type="button"
+                                onClick={() =>
+                                  handleSetSpeakerColor(
+                                    targetSpeaker.key,
+                                    targetSpeaker.label,
+                                    preset.tag
+                                  )
+                                }
+                                className={`w-5 h-5 rounded-full transition-transform flex items-center justify-center ${
+                                  isCurrent
+                                    ? 'ring-2 ring-white scale-110'
+                                    : 'opacity-70 hover:opacity-100'
+                                }`}
+                                style={{ backgroundColor: preset.hex }}
+                                title={`${preset.label} 색상으로 변경`}
+                              >
+                                {isCurrent && <Check className="w-3 h-3 text-black stroke-[3]" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleRemoveSpeaker(targetSpeaker.key, targetSpeaker.label)
+                          }
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-950/50 hover:bg-red-900/60 border border-red-500/40 text-red-300 text-xs font-medium transition-colors"
+                          title="이 항목을 출연자 목록에서 제외합니다"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>출연자 제외</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingSpeakerKey(null)}
+                          className="p-1 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
+                          title="닫기"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+            </div>
           </div>
 
           {/* 에디터 영역 + 실시간 프롬프터 컬러 미리보기 (단어별/줄별 모든 색상 100% 반영) */}
