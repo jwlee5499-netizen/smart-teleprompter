@@ -55,7 +55,8 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   const lineHeightPx = Math.round(settings.fontSize * settings.lineHeight);
   const lineHeightPxRef = useRef<number>(lineHeightPx);
   lineHeightPxRef.current = lineHeightPx;
-  const shadedBandHeight = lineHeightPx + 20;
+  // 시선을 한눈에 잡아주는 넉넉한 방송국형 포커스 가이드라인 높이 (약 1.65줄 + 여유 패딩)
+  const shadedBandHeight = Math.round(lineHeightPx * 1.65 + 24);
 
   // Broadcast Predictive Continuous Scroll Engine Refs
   const scrollYRef = useRef<number>(0);
@@ -130,11 +131,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   );
 
   /**
-   * Compute continuous target scrollY and safe ceiling for a token:
-   * - confirmedY: 현재 읽고 있는 어절의 줄 내 진행률(0~100%)에 음성인식 지연 보정(+1.5어절 시선 선행)을 반영하여
-   *   화자의 눈이 다음 줄/다음 문장으로 이동할 때 지체 없이 제때 가이드라인에 올라오도록 목표 위치를 전진시킵니다.
-   * - safeCeilingY: 화자 속도 예측 엔진이 어절과 어절 사이를 부드럽게 이어줄 때,
-   *   아직 읽지 않은 문장이 과도하게 넘어가지 않도록 보호하는 안전 상한선입니다.
+   * Compute continuous target scrollY and strict unread-text ceiling for a token:
+   * - confirmedY: 현재 읽고 있는 문장/줄이 가이드라인 안에 안정적으로 머물도록 진행률을 계산하며,
+   *   문장(또는 줄)을 다 읽는 순간 다음 읽어야 할 문장(nextSentenceY)이 정확히 가이드라인 중앙에 오도록 전환합니다.
+   * - safeCeilingY: 아직 읽지 않은 다음 줄/다음 문장(hardBoundaryY)을 절대 넘지 않도록 엄격히 잠가서,
+   *   읽지 않은 문장이 가이드라인 위로 먼저 지나가 버리는 현상을 100% 차단합니다.
    */
   const computeTargetBoundsForToken = useCallback(
     (
@@ -157,7 +158,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       if (!includeIntraLineProgress || !tokenEl) {
         return {
           confirmedY: currentRowY,
-          safeCeilingY: currentRowY + lineHeightPx * 0.45,
+          safeCeilingY: currentRowY,
         };
       }
 
@@ -207,7 +208,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
       const isAtSentenceEnd = clampedIdx >= lastNonParenSentenceTokenIdx;
 
-      // 2. 다음 문장의 첫 번째 어절 및 DOM 위치 확인 (첫 번째 어절 span을 우선 사용하여 줄바꿈된 긴 문장에서도 첫 줄 높이를 정확히 타겟팅)
+      // 2. 다음 문장의 첫 번째 어절 및 DOM 위치 확인 (첫 번째 어절 span 우선 타겟팅)
       let nextSentenceFirstTokenIdx = -1;
       for (let i = sentenceEndIdx + 1; i < tokens.length; i++) {
         if (tokens[i].sentenceIndex > currentSentenceIdx && !tokens[i].isParenthetical) {
@@ -227,34 +228,49 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       }
 
       const isLastRowOfSentence = rowEndIdx > lastNonParenSentenceTokenIdx;
-      const targetEndOfRowY =
-        isLastRowOfSentence && nextSentenceY > currentRowY ? nextSentenceY : nextRowY;
-      const effectiveDelta = Math.min(
-        lineHeightPx * 1.65,
-        Math.max(lineHeightPx * 0.80, targetEndOfRowY - currentRowY)
-      );
+      const hasNextRow = nextRowStartIdx !== -1 && nextRowY > currentRowY;
+      const hasNextSentence = nextSentenceY > currentRowY;
 
-      // [핵심 기능: 지금 말하는 문장이 끝나면 지체 없이 다음 문장 첫 줄이 가이드라인에 오도록 전환]
-      if (isAtSentenceEnd && nextSentenceY > currentRowY) {
-        const confirmedY = nextSentenceY;
-        const safeCeilingY = nextSentenceY + lineHeightPx * 1.25;
-        return { confirmedY, safeCeilingY };
+      // [핵심 1: 지금 말하는 문장이 끝나면, 다음에 읽어야 할 문장(nextSentenceY)을 정확히 가이드라인 중앙에 배치하고 그 이상 절대 넘어가지 않음]
+      if (isAtSentenceEnd) {
+        if (hasNextSentence) {
+          return {
+            confirmedY: nextSentenceY,
+            safeCeilingY: nextSentenceY, // 읽지 않은 다음 문장이 가이드라인 위로 절대 넘어가지 않도록 하드 상한선 고정
+          };
+        }
+        // 마지막 문장 끝: 화면 밖 빈 공간으로 넘어가지 않고 현재 줄에 정지
+        return {
+          confirmedY: currentRowY,
+          safeCeilingY: currentRowY,
+        };
       }
 
-      // 긴 문장 내에서 한 줄이 끝나 다음 줄(nextRow)로 줄바꿈될 때
+      // [핵심 2: 긴 문장 내에서 한 줄이 끝나면, 바로 다음 줄(nextRowY)을 정확히 가이드라인 중앙에 배치하고 그 이상 넘어가지 않음]
       const isAtRowEnd = clampedIdx >= rowEndIdx - 1;
-      if (isAtRowEnd && nextRowStartIdx !== -1 && nextRowY > currentRowY) {
-        const confirmedY = nextRowY;
-        const safeCeilingY = nextRowY + lineHeightPx * 1.25;
-        return { confirmedY, safeCeilingY };
+      if (isAtRowEnd && hasNextRow) {
+        return {
+          confirmedY: nextRowY,
+          safeCeilingY: nextRowY, // 아직 읽지 않은 다음 줄이 가이드라인을 넘지 않도록 고정
+        };
       }
 
-      // 줄 내부를 순차적으로 읽고 있는 동안:
-      // Web Speech API의 약 0.35~0.5초 인식 지연을 보상하기 위해 +1.5어절 시선 선행(Look-ahead)을 적용하고,
-      // 줄의 100%(effectiveDelta 전체)를 온전히 전진시켜 다음 줄이 늦게 올라오는 현상을 원천 해결합니다.
-      const progressFraction = Math.min(1, (wordOrderInRow + 1.5) / Math.max(1, tokensInRow));
-      const confirmedY = currentRowY + progressFraction * effectiveDelta;
-      const safeCeilingY = confirmedY + lineHeightPx * 1.25;
+      // [핵심 3: 현재 줄 내부를 읽고 있는 동안]
+      // 현재 읽고 있는 줄이 가이드라인 안에 머무르면서 부드럽게 전진하되,
+      // 아직 읽지 않은 다음 줄/문장의 중앙(hardBoundaryY)은 절대로 넘지 않도록 엄격히 제한합니다.
+      const hardBoundaryY = isLastRowOfSentence
+        ? hasNextSentence
+          ? nextSentenceY
+          : currentRowY
+        : hasNextRow
+        ? nextRowY
+        : currentRowY;
+
+      const availableSpan = Math.max(0, hardBoundaryY - currentRowY);
+      const progressFraction = Math.min(0.85, (wordOrderInRow + 0.5) / Math.max(1, tokensInRow));
+      const confirmedY = currentRowY + progressFraction * availableSpan * 0.72;
+      // 단어 사이를 부드럽게 이어주되, 절대로 다음 읽지 않은 줄/문장(hardBoundaryY)을 넘지 못함
+      const safeCeilingY = Math.min(hardBoundaryY, confirmedY + Math.min(availableSpan * 0.25, lineHeightPx * 0.30));
 
       return { confirmedY, safeCeilingY };
     },
@@ -324,7 +340,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     scrollYRef.current = 0;
     confirmedTargetYRef.current = 0;
     predictedTargetYRef.current = 0;
-    maxSafeCeilingYRef.current = lh * 1.25;
+    maxSafeCeilingYRef.current = 0;
     manualTargetYRef.current = 0;
     velocityRef.current = 0;
     lastConfirmedYRef.current = 0;
@@ -337,6 +353,26 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     if (contentTrackRef.current) {
       contentTrackRef.current.style.transform = `translate3d(0, 0px, 0)`;
     }
+
+    // 대본 맨 앞에 챕터 제목(# ...)이나 빈 줄이 있는 경우에도
+    // 첫 번째로 읽어야 할 문장(token 0)이 가이드라인 정중앙에 위치하도록 초기 정렬
+    const rafId = requestAnimationFrame(() => {
+      if (isGlidingManualRef.current || currentTokenIdxRef.current !== 0) return;
+      const bounds = computeTargetBoundsRef.current(0, false);
+      const viewport = viewportRef.current;
+      const track = contentTrackRef.current;
+      if (!bounds || !viewport || !track) return;
+
+      const maxScrollY = Math.max(0, track.scrollHeight - viewport.clientHeight);
+      const initialY = Math.max(0, Math.min(maxScrollY, bounds.confirmedY));
+      scrollYRef.current = initialY;
+      confirmedTargetYRef.current = initialY;
+      predictedTargetYRef.current = initialY;
+      maxSafeCeilingYRef.current = initialY;
+      lastConfirmedYRef.current = initialY;
+      track.style.transform = `translate3d(0, -${initialY.toFixed(2)}px, 0)`;
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [resetRevision]);
 
   const computeTargetBoundsRef = useRef(computeTargetBoundsForToken);
@@ -357,7 +393,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       manualTargetYRef.current = clampedY;
       confirmedTargetYRef.current = clampedY;
       predictedTargetYRef.current = clampedY;
-      maxSafeCeilingYRef.current = clampedY + lineHeightPxRef.current * 1.25;
+      maxSafeCeilingYRef.current = clampedY;
       lastConfirmedYRef.current = clampedY;
       lastMatchTimeRef.current = 0;
       shouldSyncGuideOnGlideEndRef.current = false;
@@ -380,7 +416,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       scrollYRef.current = clampedY;
       confirmedTargetYRef.current = clampedY;
       predictedTargetYRef.current = clampedY;
-      maxSafeCeilingYRef.current = clampedY + lineHeightPx * 1.25;
+      maxSafeCeilingYRef.current = clampedY;
       lastConfirmedYRef.current = clampedY;
       track.style.transform = `translate3d(0, -${clampedY.toFixed(2)}px, 0)`;
     };
@@ -467,7 +503,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             scrollYRef.current = clampedManualTarget;
             confirmedTargetYRef.current = clampedManualTarget;
             predictedTargetYRef.current = clampedManualTarget;
-            maxSafeCeilingYRef.current = clampedManualTarget + lineHeightPx * 1.25;
+            maxSafeCeilingYRef.current = clampedManualTarget;
             lastConfirmedYRef.current = clampedManualTarget;
             isGlidingManualRef.current = false;
 
@@ -505,12 +541,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             // 수동 모드 도중 음성 동조 ON으로 전환해도 자연스럽게 이어지도록 목표 위치 동기화
             confirmedTargetYRef.current = scrollYRef.current;
             predictedTargetYRef.current = scrollYRef.current;
-            maxSafeCeilingYRef.current = scrollYRef.current + lineHeightPx * 1.25;
+            maxSafeCeilingYRef.current = scrollYRef.current;
             lastConfirmedYRef.current = scrollYRef.current;
           } else {
-            // [방송 스튜디오급 저크 프리(Jerk-Free) 유체 순항 스크롤 엔진]:
-            // 급가속/급제동을 원천 방지하는 물리 가속도 제한(Acceleration Limiting)과
-            // 화자 발화 속도 기반 안정 순항(Continuous Cruise)을 결합하여 속도 변화 없이 극도로 부드럽게 주행합니다.
+            // [방송 스튜디오급 저크 프리(Jerk-Free) 엄격 상한선 스크롤 엔진]:
+            // - 읽어야 할 문장을 부드럽게 가이드라인 중앙으로 이동시키되,
+            //   아직 읽지 않은 다음 문장(maxSafeCeilingY)은 물리 감속 곡선(√(2·a·d))으로 완벽히 잠가
+            //   절대로 가이드라인 위로 넘어가지 않도록 보장합니다.
             if (!hasSpokenStarted) {
               velocityRef.current = 0;
             } else {
@@ -521,65 +558,56 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
               const isSpeakerActivelyReading =
                 timeSinceVoice < 2200 || audioVolumeRef.current > 4 || globalAudioState.volume > 4;
 
-              // 1. 기준 순항 속도 (Base Cruise Velocity)
-              // 화자가 읽는 동안에는 안정적으로 측정된 낭독 속도로 균일하게 유영하며,
-              // 발화가 완전히 멈췄을 때만 점진적으로 0으로 정지합니다.
-              const targetCruise = isSpeakerActivelyReading ? predictedSpeedRef.current : 0;
-
-              // 2. 현재 발화 위치 추종 및 여유 공간 계산
+              // 1. 현재 발화 목표 및 미발화 하드 상한선까지의 남은 거리 계산
               const gapToConfirmed = confirmedTargetYRef.current - scrollYRef.current;
               const headroomToCeiling = Math.max(0, maxSafeCeilingYRef.current - scrollYRef.current);
 
+              const maxAccel = lineHeightPx * 0.70;
+              const maxDecel = lineHeightPx * 0.85;
+              const maxSafeVelocity = lineHeightPx * 0.75;
+
               let desiredVelocity = 0;
 
-              if (isSpeakerActivelyReading && headroomToCeiling > 1.0) {
-                if (gapToConfirmed > 0) {
-                  // 스크롤이 현재 발화 위치보다 뒤처진 경우:
-                  // 속도를 급격히 튀기지 않고 아주 부드러운 미세 비례 추종(0.65배)만 더해 차분하게 좁힘
-                  const catchUpBoost = Math.min(lineHeightPx * 0.28, gapToConfirmed * 0.65);
-                  desiredVelocity = targetCruise + catchUpBoost;
+              if (headroomToCeiling > 0.4) {
+                // 물리 감속 곡선: 남은 거리(headroomToCeiling)에서 maxDecel로 부드럽게 0에 안착하는 최대 속도 (v = √(2ad))
+                const brakingLimitVelocity = Math.sqrt(2 * maxDecel * headroomToCeiling);
+
+                if (gapToConfirmed > 0.5) {
+                  // 읽어야 할 목표 위치(confirmedTargetY)가 아직 아래에 있는 경우:
+                  // 화자 낭독 속도에 맞춘 부드러운 추종으로 가이드라인 중앙까지 이동
+                  const followSpeed = predictedSpeedRef.current * 0.75 + gapToConfirmed * 1.15;
+                  desiredVelocity = Math.min(maxSafeVelocity, followSpeed, brakingLimitVelocity);
+                } else if (isSpeakerActivelyReading) {
+                  // 현재 확인된 위치에 도달했지만 아직 줄 내부를 계속 읽는 중:
+                  // 미발화 상한선(hardBoundaryY)까지만 아주 잔잔하게 유영하며, 상한선 도달 시 부드럽게 정지
+                  const gentleCruise = predictedSpeedRef.current * 0.45;
+                  desiredVelocity = Math.min(maxSafeVelocity, gentleCruise, brakingLimitVelocity);
                 } else {
-                  // 스크롤이 현재 발화 위치보다 살짝 앞선 경우:
-                  // 급브레이크를 밟지 않고 서서히 감속하되, 말하고 있는 동안에는 최소 미동 속도(0.12배)를 유지해 울컥거림 방지
-                  const easeTrim = Math.max(-targetCruise * 0.70, gapToConfirmed * 0.50);
-                  desiredVelocity = Math.max(lineHeightPx * 0.12, targetCruise + easeTrim);
+                  desiredVelocity = 0;
                 }
-
-                // 상한선(천장)에 근접할 때는 완만한 감속 곡선 적용 (벽에 부딪히듯 멈추는 급제동 원천 차단)
-                if (headroomToCeiling < lineHeightPx * 0.85) {
-                  const ceilingFactor = Math.max(0, headroomToCeiling / (lineHeightPx * 0.85));
-                  desiredVelocity = desiredVelocity * ceilingFactor;
-                }
-
-                // 시선이 흔들리지 않도록 최대 속도 상한선 엄격 제한 (~46px/s)
-                const maxSafeVelocity = lineHeightPx * 0.70;
-                desiredVelocity = Math.min(maxSafeVelocity, desiredVelocity);
-              } else if (!isSpeakerActivelyReading) {
-                // 발화 정지 시 부드럽게 0으로 수렴
+              } else {
+                // 아직 읽지 않은 다음 문장이 이미 가이드라인 중앙에 정확히 위치함 -> 완전 정지하여 발화 대기
                 desiredVelocity = 0;
               }
 
-              // 3. 물리적 가속도/감속도 상한선 (Jerk-Free Acceleration Limiter)
-              // 프레임당 속도 변화율(초당 가속/감속량)을 엄격히 제한하여 어떠한 상황에서도 급발진이나 급정거가 발생할 수 없습니다.
-              const maxAccel = lineHeightPx * 0.65; // 최대 가속도 (~44 px/s²)
-              const maxDecel = isSpeakerActivelyReading
-                ? lineHeightPx * 0.55 // 말하는 중에는 지극히 부드러운 감속 (~37 px/s²)
-                : lineHeightPx * 1.00; // 말을 멈췄을 때는 차분한 정지 감속 (~68 px/s²)
-
+              // 2. 물리적 가속도/감속도 상한선 (Jerk-Free Acceleration Limiter)
               if (desiredVelocity > velocityRef.current) {
                 velocityRef.current = Math.min(desiredVelocity, velocityRef.current + maxAccel * dt);
               } else {
-                velocityRef.current = Math.max(desiredVelocity, velocityRef.current - maxDecel * dt);
+                // 상한선 근접 시 오버슈트를 0px로 막기 위해 brakingLimit 이하로 즉시 안전 감속
+                const hardCap = headroomToCeiling > 0.4 ? Math.sqrt(2 * maxDecel * headroomToCeiling) : 0;
+                const steppedDown = Math.max(desiredVelocity, velocityRef.current - maxDecel * dt);
+                velocityRef.current = Math.min(steppedDown, Math.max(desiredVelocity, hardCap));
               }
 
-              // 4. 스크롤 위치 적용 (부드러운 GPU 서브픽셀 주행)
-              if (velocityRef.current > 0.05 && headroomToCeiling > 0.5) {
+              // 3. 스크롤 위치 적용 (maxSafeCeilingY 절대 초과 불가)
+              if (velocityRef.current > 0.05 && headroomToCeiling > 0.3) {
                 const nextY = Math.min(
                   maxSafeCeilingYRef.current,
                   scrollYRef.current + velocityRef.current * dt
                 );
                 scrollYRef.current = Math.max(0, Math.min(maxScrollY, nextY));
-              } else if (headroomToCeiling <= 0.5 && !isSpeakerActivelyReading) {
+              } else if (headroomToCeiling <= 0.3) {
                 velocityRef.current = 0;
               }
             }
@@ -656,7 +684,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       manualTargetYRef.current = nextY;
       confirmedTargetYRef.current = nextY;
       predictedTargetYRef.current = nextY;
-      maxSafeCeilingYRef.current = nextY + lineHeightPx * 1.25;
+      maxSafeCeilingYRef.current = nextY;
       lastConfirmedYRef.current = nextY;
       velocityRef.current = 0;
       shouldSyncGuideOnGlideEndRef.current = true;
@@ -773,7 +801,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
         </div>
       )}
 
-      {/* 1. 읽는 위치의 단일 포커스 음영 줄 (Reading Position Focus Band) */}
+      {/* 1. 읽는 위치의 대형 포커스 가이드라인 영역 (Enlarged Broadcast Focus Guide Band) */}
       {settings.showGuideBar && (
         <div
           className="absolute left-0 right-0 z-20 pointer-events-none flex items-center transition-all duration-300 ease-out"
@@ -781,11 +809,17 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             top: `${settings.guidePosition}%`,
             transform: 'translateY(-50%)',
             height: `${shadedBandHeight}px`,
-            paddingLeft: `${Math.max(2, settings.marginHorizontal - 2)}%`,
-            paddingRight: `${Math.max(2, settings.marginHorizontal - 2)}%`,
+            paddingLeft: `${Math.max(2, settings.marginHorizontal - 3)}%`,
+            paddingRight: `${Math.max(2, settings.marginHorizontal - 3)}%`,
           }}
         >
-          <div className="w-full h-full rounded-2xl bg-blue-500/[0.13] border-l-4 border-blue-500 shadow-[0_0_24px_rgba(59,130,246,0.18)]" />
+          <div
+            className={`w-full h-full rounded-2xl border-y-2 border-l-[6px] border-r-[6px] shadow-[0_0_34px_rgba(59,130,246,0.24)] ${
+              settings.theme === 'light'
+                ? 'bg-blue-500/[0.12] border-y-blue-500/50 border-l-blue-600 border-r-blue-600'
+                : 'bg-blue-500/[0.16] border-y-blue-400/55 border-l-blue-500 border-r-blue-500'
+            }`}
+          />
         </div>
       )}
 
@@ -795,8 +829,10 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
           className="absolute left-0 right-0 z-30 pointer-events-none flex items-center transition-all duration-300 ease-out"
           style={{ top: `${settings.guidePosition}%` }}
         >
-          {/* 가이드 수평선 */}
-          <div className="w-full border-b border-blue-500/20"></div>
+          {/* 좌측 대형 시선 앵커 화살표 */}
+          <div className="absolute left-3 -translate-y-1/2 text-blue-400 font-bold text-2xl leading-none drop-shadow-[0_0_8px_rgba(59,130,246,0.8)]">
+            ▶
+          </div>
 
           {/* 좌측 마커 & 위치 조절 버튼 — 스크롤이 시작되면 대본 글씨를 가리지 않도록 자동으로 숨김 */}
           <div
@@ -806,7 +842,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                 : 'opacity-100 pointer-events-auto'
             }`}
             style={{
-              bottom: `${Math.round(shadedBandHeight / 2 + 8)}px`,
+              bottom: `${Math.round(shadedBandHeight / 2 + 10)}px`,
             }}
           >
             <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></span>
@@ -851,8 +887,8 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             )}
           </div>
 
-          {/* 우측 인디케이터 화살표 */}
-          <div className="absolute right-4 -translate-y-1/2 text-blue-400/70 font-mono text-sm">
+          {/* 우측 대형 시선 앵커 화살표 */}
+          <div className="absolute right-3 -translate-y-1/2 text-blue-400 font-bold text-2xl leading-none drop-shadow-[0_0_8px_rgba(59,130,246,0.8)]">
             ◀
           </div>
         </div>
@@ -863,7 +899,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
         <div
           className="absolute right-4 z-30 pointer-events-auto flex items-center gap-1.5 transition-all duration-300"
           style={{
-            top: `calc(${settings.guidePosition}% - ${Math.round(shadedBandHeight / 2 + 34)}px)`,
+            top: `max(68px, calc(${settings.guidePosition}% - ${Math.round(shadedBandHeight / 2 + 38)}px))`,
           }}
         >
           <button
