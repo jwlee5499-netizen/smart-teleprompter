@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Play,
   Pause,
@@ -47,7 +47,7 @@ const MicVolumeMeter: React.FC<{ active: boolean }> = React.memo(({ active }) =>
           key={idx}
           className={`w-1 rounded-sm transition-colors duration-75 ${
             vol >= threshold
-              ? 'bg-emerald-400 shadow-[0_0_4px_rgba(52,211,153,0.8)]'
+              ? 'bg-emerald-400'
               : 'bg-gray-700'
           }`}
           style={{ height: `${(idx + 1) * 2.5 + 4}px` }}
@@ -99,10 +99,13 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isVisible, setIsVisible] = useState(true);
   const [isHoveringControls, setIsHoveringControls] = useState(false);
+  const isVisibleRef = useRef(isVisible);
+  isVisibleRef.current = isVisible;
 
-  // Auto-hide controls when playing and mouse is inactive; immediately reveal when paused or hovering controls
+  // Auto-hide controls when playing and mouse is inactive (200ms 쓰로틀링 + passive 리스너로 스크롤 중 메인 스레드 부하 차단)
   useEffect(() => {
     let timeout: NodeJS.Timeout | undefined;
+    let lastMoveTs = 0;
 
     const scheduleHide = () => {
       if (timeout) clearTimeout(timeout);
@@ -118,11 +121,16 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
     }
 
     const handleMouseMove = () => {
-      setIsVisible(true);
+      const now = performance.now();
+      if (isVisibleRef.current && now - lastMoveTs < 250) return;
+      lastMoveTs = now;
+      if (!isVisibleRef.current) {
+        setIsVisible(true);
+      }
       scheduleHide();
     };
 
-    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mousemove', handleMouseMove, { passive: true });
     return () => {
       window.removeEventListener('mousemove', handleMouseMove);
       if (timeout) clearTimeout(timeout);
@@ -177,21 +185,21 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
             <div className="flex items-center gap-3">
               <button
                 onClick={onBackToEdit}
-                className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-gray-800/90 hover:bg-gray-700 text-sm font-medium text-white border border-gray-700 backdrop-blur transition-all shadow"
+                className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#1c1d24] hover:bg-gray-700 text-sm font-medium text-white border border-gray-700 transition-colors shadow"
               >
                 <Edit3 className="w-4 h-4" />
                 <span>대본 편집</span>
               </button>
 
               {settings.showTimer && (
-                <div className="px-3 py-1.5 rounded-lg bg-black/70 border border-gray-800 text-sm font-mono text-emerald-400 backdrop-blur flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                <div className="px-3 py-1.5 rounded-lg bg-[#0d0e12]/95 border border-gray-800 text-sm font-mono text-emerald-400 flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
                   <span>{formatTime(elapsedSeconds)}</span>
                 </div>
               )}
 
               {settings.showProgressBar && (
-                <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/70 border border-gray-800 text-xs font-mono text-gray-300 backdrop-blur">
+                <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0d0e12]/95 border border-gray-800 text-xs font-mono text-gray-300">
                   <span>진행률</span>
                   <span className="text-blue-400 font-bold">{Math.round(progressPercent)}%</span>
                 </div>
@@ -203,12 +211,12 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
               {settings.voiceTracking ? (
                 <div className="flex items-center gap-2">
                   <div
-                    className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold backdrop-blur border transition-all ${
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                       isListening
                         ? hasSpokenStarted
-                          ? 'bg-emerald-900/40 border-emerald-500/70 text-emerald-200'
-                          : 'bg-blue-900/40 border-blue-500/70 text-blue-200'
-                        : 'bg-yellow-900/30 border-yellow-600 text-yellow-300'
+                          ? 'bg-[#0a261c]/95 border-emerald-500/70 text-emerald-200'
+                          : 'bg-[#0c1a36]/95 border-blue-500/70 text-blue-200'
+                        : 'bg-[#282008]/95 border-yellow-600 text-yellow-300'
                     }`}
                   >
                     <Mic
@@ -233,7 +241,7 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-800/70 border border-gray-700 text-gray-400 backdrop-blur">
+                <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181920]/95 border border-gray-700 text-gray-400">
                   <span>수동 속도 스크롤 모드</span>
                 </div>
               )}
@@ -241,7 +249,7 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
               {/* 전체화면 */}
               <button
                 onClick={toggleFullscreen}
-                className="p-2 rounded-lg bg-gray-800/80 hover:bg-gray-700 text-white border border-gray-700 backdrop-blur transition-all"
+                className="p-2 rounded-lg bg-[#1c1d24] hover:bg-gray-700 text-white border border-gray-700 transition-colors"
                 title="전체화면"
               >
                 {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
@@ -251,7 +259,7 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
 
           {/* 마이크/음성인식 에러 경고 배너 */}
           {speechError && (
-            <div className="self-center flex items-center gap-3 px-4 py-2 rounded-xl bg-red-950/90 border border-red-500/80 text-xs text-red-200 backdrop-blur shadow-xl max-w-2xl">
+            <div className="self-center flex items-center gap-3 px-4 py-2 rounded-xl bg-[#2a0a0e]/95 border border-red-500/80 text-xs text-red-200 shadow-lg max-w-2xl">
               <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
               <span className="flex-1">{speechError}</span>
               {onRetryMic && (
@@ -276,7 +284,7 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
           isVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4 hover:opacity-100 hover:translate-y-0'
         }`}
       >
-        <div className="bg-[#141418]/90 border border-gray-700/70 backdrop-blur-xl px-5 py-3 rounded-2xl shadow-2xl flex items-center gap-4 text-white">
+        <div className="bg-[#14151c]/95 border border-gray-700/80 px-5 py-3 rounded-2xl shadow-2xl flex items-center gap-4 text-white">
           {/* 음성 추적 토글 버튼 */}
           <button
             onClick={onToggleVoiceTracking}

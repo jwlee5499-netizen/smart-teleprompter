@@ -47,7 +47,6 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   const viewportRef = useRef<HTMLDivElement>(null);
   const contentTrackRef = useRef<HTMLDivElement>(null);
   const tokenElementsRef = useRef<(HTMLSpanElement | null)[]>([]);
-  const sentenceElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
 
   // Pre-calculate line height in px for accurate positioning
   const lineHeightPx = Math.round(settings.fontSize * settings.lineHeight);
@@ -111,17 +110,49 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     };
   }, []);
 
-  // UI state
+  // UI state (스크롤 중 리렌더링을 유발하던 hoveredSentenceIdx 상태를 완전히 제거하여 스크롤 중 React 리렌더링 0회 보장)
   const [isChapterDrawerOpen, setIsChapterDrawerOpen] = useState(false);
-  const [hoveredSentenceIdx, setHoveredSentenceIdx] = useState<number | null>(null);
+  const isActivelyScrolling = isPlaying && (!settings.voiceTracking || hasSpokenStarted);
 
-  // Clear hovered highlight once playback starts and speaker begins
-  useEffect(() => {
-    if (isPlaying && hasSpokenStarted) {
-      setHoveredSentenceIdx(null);
-      if (onHoverTokenIndex) {
-        onHoverTokenIndex(null);
+  // 문장별 마지막 발화 토큰 및 다음 문장 첫 발화 토큰 인덱스 O(N) 사전 계산 캐시
+  const sentenceNavCache = React.useMemo(() => {
+    const len = tokens.length;
+    const lastSpokenInSentence = new Int32Array(len);
+    const nextSentenceFirstSpoken = new Int32Array(len);
+    nextSentenceFirstSpoken.fill(-1);
+
+    let i = 0;
+    while (i < len) {
+      const sIdx = tokens[i].sentenceIndex;
+      let end = i;
+      while (end + 1 < len && tokens[end + 1].sentenceIndex === sIdx) {
+        end++;
       }
+      let lastNonParen = end;
+      while (lastNonParen > i && tokens[lastNonParen]?.isParenthetical) {
+        lastNonParen--;
+      }
+      let nextSpoken = -1;
+      for (let k = end + 1; k < len; k++) {
+        if (tokens[k].sentenceIndex > sIdx && !tokens[k].isParenthetical) {
+          nextSpoken = k;
+          break;
+        }
+      }
+      for (let j = i; j <= end; j++) {
+        lastSpokenInSentence[j] = lastNonParen;
+        nextSentenceFirstSpoken[j] = nextSpoken;
+      }
+      i = end + 1;
+    }
+
+    return { lastSpokenInSentence, nextSentenceFirstSpoken };
+  }, [tokens]);
+
+  // Clear hovered token ref once playback starts and speaker begins
+  useEffect(() => {
+    if (isPlaying && hasSpokenStarted && onHoverTokenIndex) {
+      onHoverTokenIndex(null);
     }
   }, [isPlaying, hasSpokenStarted, onHoverTokenIndex]);
 
@@ -192,7 +223,6 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       if (yCache.length !== tokens.length) return null;
 
       const clampedIdx = Math.max(0, Math.min(tokens.length - 1, tokenIdx));
-      const tok = tokens[clampedIdx];
       const currentRowY = yCache[clampedIdx];
 
       if (!includeIntraLineProgress) {
@@ -224,33 +254,12 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       const tokensInRow = Math.max(1, rowEndIdx - rowStartIdx);
       const wordOrderInRow = clampedIdx - rowStartIdx; // 0-indexed within current row
 
-      // 1. 현재 문장의 경계 및 마지막 유효 어절 인덱스 계산
-      const currentSentenceIdx = tok.sentenceIndex;
-      let sentenceEndIdx = clampedIdx;
-      while (
-        sentenceEndIdx + 1 < tokens.length &&
-        tokens[sentenceEndIdx + 1].sentenceIndex === currentSentenceIdx
-      ) {
-        sentenceEndIdx++;
-      }
-
-      // 문장 내 마지막 비지문 어절
-      let lastNonParenSentenceTokenIdx = sentenceEndIdx;
-      while (lastNonParenSentenceTokenIdx > rowStartIdx && tokens[lastNonParenSentenceTokenIdx]?.isParenthetical) {
-        lastNonParenSentenceTokenIdx--;
-      }
+      // 1. 사전 계산된 Int32Array에서 현재 문장 마지막 발화 어절 및 다음 문장 첫 발화 어절 O(1) 조회
+      const lastNonParenSentenceTokenIdx = sentenceNavCache.lastSpokenInSentence[clampedIdx];
+      const nextSpokenIdx = sentenceNavCache.nextSentenceFirstSpoken[clampedIdx];
+      const nextSentenceY = nextSpokenIdx !== -1 ? yCache[nextSpokenIdx] : -1;
 
       const isAtSentenceEnd = clampedIdx >= lastNonParenSentenceTokenIdx;
-
-      // 2. 다음 문장의 첫 번째 발화 어절 Y 좌표 확인 (사전 계산된 캐시에서 O(1) 조회)
-      let nextSentenceY = -1;
-      for (let i = sentenceEndIdx + 1; i < tokens.length; i++) {
-        if (tokens[i].sentenceIndex > currentSentenceIdx && !tokens[i].isParenthetical) {
-          nextSentenceY = yCache[i];
-          break;
-        }
-      }
-
       const isLastRowOfSentence = rowEndIdx > lastNonParenSentenceTokenIdx;
       const hasNextRow = nextRowStartIdx !== -1 && nextRowY > currentRowY;
       const hasNextSentence = nextSentenceY > currentRowY;
@@ -279,6 +288,9 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       }
 
       // [핵심 3: 현재 줄 내부를 읽고 있는 동안]
+      // 상한선(safeCeilingY)을 실제 다음 읽을 줄/문장(hardBoundaryY)으로 설정하여:
+      // 1) 아직 읽지 않은 다음 문장은 절대 가이드라인 위로 넘어가지 않으면서도
+      // 2) 줄 중간마다 어절 단위로 급제동·재가속하던 톱니바퀴 버벅임을 완전히 제거합니다!
       const hardBoundaryY = isLastRowOfSentence
         ? hasNextSentence
           ? nextSentenceY
@@ -288,13 +300,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
         : currentRowY;
 
       const availableSpan = Math.max(0, hardBoundaryY - currentRowY);
-      const progressFraction = Math.min(0.85, (wordOrderInRow + 0.5) / Math.max(1, tokensInRow));
-      const confirmedY = currentRowY + progressFraction * availableSpan * 0.72;
-      const safeCeilingY = Math.min(hardBoundaryY, confirmedY + Math.min(availableSpan * 0.25, lineHeightPx * 0.30));
+      const progressFraction = Math.min(0.92, (wordOrderInRow + 0.65) / Math.max(1, tokensInRow));
+      const confirmedY = currentRowY + progressFraction * availableSpan * 0.88;
+      const safeCeilingY = hardBoundaryY;
 
       return { confirmedY, safeCeilingY };
     },
-    [tokens, lineHeightPx, rebuildLayoutCache]
+    [tokens, lineHeightPx, rebuildLayoutCache, sentenceNavCache]
   );
 
   // Helper: O(log N) binary search on pre-computed tokenYCacheRef (0 DOM reads!)
@@ -558,12 +570,12 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
           }
         } else if (isPlayingRef.current) {
           if (!voiceTrackingRef.current) {
-            // [수동 연속 스크롤 모드 (음성 동조 OFF 시)]: 설정된 속도로 일정하게 상승
+            // [수동 연속 스크롤 모드 (음성 동조 OFF 시)]: 지수 감쇠 보간으로 프레임 드랍에도 흔들림 없는 등속 상승
             const desiredVelocity = scrollSpeedRef.current * 2.0;
-            const inertiaFactor = Math.min(1, dt * 3.5);
+            const smoothFactor = 1 - Math.exp(-dt * 6.0);
             velocityRef.current = Math.max(
               0,
-              velocityRef.current + (desiredVelocity - velocityRef.current) * inertiaFactor
+              velocityRef.current + (desiredVelocity - velocityRef.current) * smoothFactor
             );
             scrollYRef.current = Math.max(
               0,
@@ -574,7 +586,9 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             maxSafeCeilingYRef.current = scrollYRef.current;
             lastConfirmedYRef.current = scrollYRef.current;
           } else {
-            // [방송 스튜디오급 저크 프리(Jerk-Free) 엄격 상한선 스크롤 엔진]:
+            // [방송 스튜디오급 연속 유체 보간(Continuous Fluid Glide) + 엄격 상한선 엔진]:
+            // 네트워크 음성인식이 0.3~0.5초 간격으로 들어와도 톱니바퀴 끊김 없이 매끄럽게 미끄러지며,
+            // 아직 읽지 않은 다음 문장 상한선(maxSafeCeilingY) 앞에서만 유체처럼 부드럽게 감속 정지합니다.
             if (!hasSpokenStartedRef.current) {
               velocityRef.current = 0;
             } else {
@@ -583,25 +597,26 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                 now - globalAudioState.lastVoiceTime
               );
               const isSpeakerActivelyReading =
-                timeSinceVoice < 2200 || globalAudioState.volume > 4;
+                timeSinceVoice < 2400 || globalAudioState.volume > 4;
 
               const gapToConfirmed = confirmedTargetYRef.current - scrollYRef.current;
               const headroomToCeiling = Math.max(0, maxSafeCeilingYRef.current - scrollYRef.current);
 
-              const maxAccel = lh * 0.70;
-              const maxDecel = lh * 0.85;
-              const maxSafeVelocity = lh * 0.75;
+              const maxDecel = lh * 1.10;
+              const maxSafeVelocity = lh * 0.95;
 
               let desiredVelocity = 0;
 
-              if (headroomToCeiling > 0.4) {
+              if (headroomToCeiling > 0.35) {
                 const brakingLimitVelocity = Math.sqrt(2 * maxDecel * headroomToCeiling);
 
                 if (gapToConfirmed > 0.5) {
-                  const followSpeed = predictedSpeedRef.current * 0.75 + gapToConfirmed * 1.15;
+                  // 확정된 위치보다 뒤처진 경우: 평균 발화 속도에 비례 추종력을 더해 끊김 없이 연속 추격
+                  const followSpeed = predictedSpeedRef.current * 0.85 + gapToConfirmed * 1.45;
                   desiredVelocity = Math.min(maxSafeVelocity, followSpeed, brakingLimitVelocity);
                 } else if (isSpeakerActivelyReading) {
-                  const gentleCruise = predictedSpeedRef.current * 0.45;
+                  // 다음 음성 패킷이 오기 전 0.3~0.5초 구간에서도 멈칫거리지 않고 발화 속도로 부드럽게 순항
+                  const gentleCruise = predictedSpeedRef.current * 0.62;
                   desiredVelocity = Math.min(maxSafeVelocity, gentleCruise, brakingLimitVelocity);
                 } else {
                   desiredVelocity = 0;
@@ -610,21 +625,21 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                 desiredVelocity = 0;
               }
 
-              if (desiredVelocity > velocityRef.current) {
-                velocityRef.current = Math.min(desiredVelocity, velocityRef.current + maxAccel * dt);
-              } else {
-                const hardCap = headroomToCeiling > 0.4 ? Math.sqrt(2 * maxDecel * headroomToCeiling) : 0;
-                const steppedDown = Math.max(desiredVelocity, velocityRef.current - maxDecel * dt);
-                velocityRef.current = Math.min(steppedDown, Math.max(desiredVelocity, hardCap));
-              }
+              // 급격한 속도 계단 변화를 없애는 지수 평활 필터 + 상한선 안전 제동 보장
+              const smoothRate = desiredVelocity >= velocityRef.current ? 9.5 : 12.0;
+              const alpha = 1 - Math.exp(-dt * smoothRate);
+              const smoothed = velocityRef.current + (desiredVelocity - velocityRef.current) * alpha;
+              const hardCap =
+                headroomToCeiling > 0.35 ? Math.sqrt(2 * maxDecel * headroomToCeiling) : 0;
+              velocityRef.current = Math.max(0, Math.min(smoothed, Math.max(desiredVelocity, hardCap)));
 
-              if (velocityRef.current > 0.05 && headroomToCeiling > 0.3) {
+              if (velocityRef.current > 0.04 && headroomToCeiling > 0.25) {
                 const nextY = Math.min(
                   maxSafeCeilingYRef.current,
                   scrollYRef.current + velocityRef.current * dt
                 );
                 scrollYRef.current = Math.max(0, Math.min(maxScrollY, nextY));
-              } else if (headroomToCeiling <= 0.3) {
+              } else if (headroomToCeiling <= 0.25) {
                 velocityRef.current = 0;
               }
             }
@@ -798,23 +813,56 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     onUpdateSettings({ guidePosition: newPos });
   };
 
+  // 단일 이벤트 위임 핸들러: 수천 개 문장마다 개별 클로저를 생성하거나 React 상태를 바꾸지 않고 클릭/호버 처리
+  const handleTrackClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const lineEl = (e.target as HTMLElement)?.closest?.('[data-first-token]') as HTMLElement | null;
+      if (!lineEl) return;
+      const tokIdx = parseInt(lineEl.getAttribute('data-first-token') || '', 10);
+      if (Number.isFinite(tokIdx) && tokIdx >= 0) {
+        onSelectTokenIndex(tokIdx, true);
+      }
+    },
+    [onSelectTokenIndex]
+  );
+
+  const handleTrackMouseOver = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (isActivelyScrolling || !onHoverTokenIndex) return;
+      const lineEl = (e.target as HTMLElement)?.closest?.('[data-first-token]') as HTMLElement | null;
+      if (!lineEl) return;
+      const tokIdx = parseInt(lineEl.getAttribute('data-first-token') || '', 10);
+      if (Number.isFinite(tokIdx) && tokIdx >= 0) {
+        onHoverTokenIndex(tokIdx);
+      }
+    },
+    [isActivelyScrolling, onHoverTokenIndex]
+  );
+
+  const handleTrackMouseLeave = useCallback(() => {
+    if (onHoverTokenIndex) {
+      onHoverTokenIndex(null);
+    }
+  }, [onHoverTokenIndex]);
+
   return (
     <div
       ref={viewportRef}
+      style={{ contain: 'strict' }}
       className={`relative w-full h-screen overflow-hidden select-none ${getThemeClass()}`}
     >
-      {/* 강사가 아직 첫 발화를 시작하기 전 안내 배너 */}
+      {/* 강사가 아직 첫 발화를 시작하기 전 안내 배너 (GPU 과부하를 유발하는 backdrop-blur 및 animate-ping 제거) */}
       {isPlaying && settings.voiceTracking && !hasSpokenStarted && (
-        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none flex items-center gap-2 px-4 py-1.5 rounded-full bg-blue-950/90 border border-blue-500/60 text-blue-200 text-xs font-medium shadow-xl backdrop-blur-md">
-          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#0c162e]/95 border border-blue-500/60 text-blue-200 text-xs font-medium shadow-lg">
+          <span className="w-2 h-2 rounded-full bg-emerald-400" />
           <span>대본을 읽기 시작하시면 그때부터 읽는 속도에 맞춰 스크롤됩니다 (읽지 않은 부분은 절대 먼저 넘어가지 않습니다)</span>
         </div>
       )}
 
-      {/* 1. 읽는 위치의 대형 포커스 가이드라인 영역 (Enlarged Broadcast Focus Guide Band) */}
+      {/* 1. 읽는 위치의 대형 포커스 가이드라인 영역 (무거운 대형 box-shadow 필터 제거로 합성 속도 극대화) */}
       {settings.showGuideBar && (
         <div
-          className="absolute left-0 right-0 z-20 pointer-events-none flex items-center transition-all duration-300 ease-out"
+          className="absolute left-0 right-0 z-20 pointer-events-none flex items-center"
           style={{
             top: `${settings.guidePosition}%`,
             transform: 'translateY(-50%)',
@@ -824,30 +872,30 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
           }}
         >
           <div
-            className={`w-full h-full rounded-2xl border-y-2 border-l-[6px] border-r-[6px] shadow-[0_0_34px_rgba(59,130,246,0.24)] ${
+            className={`w-full h-full rounded-2xl border-y-2 border-l-[6px] border-r-[6px] ${
               settings.theme === 'light'
-                ? 'bg-blue-500/[0.12] border-y-blue-500/50 border-l-blue-600 border-r-blue-600'
-                : 'bg-blue-500/[0.16] border-y-blue-400/55 border-l-blue-500 border-r-blue-500'
+                ? 'bg-blue-500/[0.10] border-y-blue-500/50 border-l-blue-600 border-r-blue-600'
+                : 'bg-blue-500/[0.14] border-y-blue-400/55 border-l-blue-500 border-r-blue-500'
             }`}
           />
         </div>
       )}
 
-      {/* 2. 읽는 위치 표시 인디케이터 및 문장 이동 버튼 (음영 줄 위쪽에 위치하여 글씨를 가리지 않음) */}
+      {/* 2. 읽는 위치 표시 인디케이터 및 문장 이동 버튼 */}
       {settings.showGuideBar && (
         <div
-          className="absolute left-0 right-0 z-30 pointer-events-none flex items-center transition-all duration-300 ease-out"
+          className="absolute left-0 right-0 z-30 pointer-events-none flex items-center"
           style={{ top: `${settings.guidePosition}%` }}
         >
-          {/* 좌측 대형 시선 앵커 화살표 */}
-          <div className="absolute left-3 -translate-y-1/2 text-blue-400 font-bold text-2xl leading-none drop-shadow-[0_0_8px_rgba(59,130,246,0.8)]">
+          {/* 좌측 대형 시선 앵커 화살표 (SVG drop-shadow 필터 제거) */}
+          <div className="absolute left-3 -translate-y-1/2 text-blue-400 font-bold text-2xl leading-none">
             ▶
           </div>
 
           {/* 좌측 마커 & 위치 조절 버튼 — 스크롤이 시작되면 대본 글씨를 가리지 않도록 자동으로 숨김 */}
           <div
-            className={`absolute left-4 flex items-center gap-2 bg-[#141418]/95 border border-blue-500/50 text-white text-xs px-3 py-1 rounded-full shadow-xl backdrop-blur-md transition-opacity duration-300 ${
-              isPlaying && (!settings.voiceTracking || hasSpokenStarted)
+            className={`absolute left-4 flex items-center gap-2 bg-[#14151c]/95 border border-blue-500/50 text-white text-xs px-3 py-1 rounded-full shadow-lg transition-opacity duration-200 ${
+              isActivelyScrolling
                 ? 'opacity-0 pointer-events-none'
                 : 'opacity-100 pointer-events-auto'
             }`}
@@ -855,7 +903,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
               bottom: `${Math.round(shadedBandHeight / 2 + 10)}px`,
             }}
           >
-            <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></span>
+            <span className="w-2 h-2 rounded-full bg-blue-400"></span>
             <span className="font-semibold text-blue-300">읽는 위치 ({settings.guidePosition}%)</span>
             <div className="flex items-center gap-0.5 ml-1 border-l border-gray-700 pl-1.5">
               <button
@@ -898,7 +946,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
           </div>
 
           {/* 우측 대형 시선 앵커 화살표 */}
-          <div className="absolute right-3 -translate-y-1/2 text-blue-400 font-bold text-2xl leading-none drop-shadow-[0_0_8px_rgba(59,130,246,0.8)]">
+          <div className="absolute right-3 -translate-y-1/2 text-blue-400 font-bold text-2xl leading-none">
             ◀
           </div>
         </div>
@@ -907,14 +955,14 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       {/* 우측 챕터 목차 버튼 (가이드바 숨김 시에도 항상 접근 가능) */}
       {chapters.length > 0 && (
         <div
-          className="absolute right-4 z-30 pointer-events-auto flex items-center gap-1.5 transition-all duration-300"
+          className="absolute right-4 z-30 pointer-events-auto flex items-center gap-1.5"
           style={{
             top: `max(68px, calc(${settings.guidePosition}% - ${Math.round(shadedBandHeight / 2 + 38)}px))`,
           }}
         >
           <button
             onClick={() => setIsChapterDrawerOpen(!isChapterDrawerOpen)}
-            className="flex items-center gap-1.5 px-3 py-1 bg-blue-600/80 hover:bg-blue-600 text-white text-xs font-semibold rounded-full shadow-lg backdrop-blur-md transition-all border border-blue-400/40"
+            className="flex items-center gap-1.5 px-3 py-1 bg-blue-700 hover:bg-blue-600 text-white text-xs font-semibold rounded-full shadow-md transition-colors border border-blue-400/40"
             title="대본 챕터 목차 열기"
           >
             <List className="w-3.5 h-3.5" />
@@ -925,7 +973,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
       {/* 3. 챕터 목차 슬라이드 드로어 (우측 퀵 점프 메뉴) */}
       {isChapterDrawerOpen && chapters.length > 0 && (
-        <div className="absolute right-4 top-20 z-50 w-72 max-h-[75vh] bg-[#141418]/95 border border-blue-500/40 rounded-2xl shadow-2xl backdrop-blur-xl p-4 text-white flex flex-col pointer-events-auto animate-fade-in">
+        <div className="absolute right-4 top-20 z-50 w-72 max-h-[75vh] bg-[#14151c] border border-blue-500/40 rounded-2xl shadow-2xl p-4 text-white flex flex-col pointer-events-auto">
           <div className="flex items-center justify-between pb-3 border-b border-gray-800">
             <div className="flex items-center gap-2 text-sm font-bold text-blue-400">
               <Bookmark className="w-4 h-4" />
@@ -947,7 +995,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                   onSelectTokenIndex(chap.tokenIndex, false);
                   setIsChapterDrawerOpen(false);
                 }}
-                className="w-full text-left p-2.5 rounded-xl text-xs font-medium hover:bg-blue-600/20 hover:border-blue-500/40 border border-transparent text-gray-300 hover:text-white transition-all flex items-center justify-between group"
+                className="w-full text-left p-2.5 rounded-xl text-xs font-medium hover:bg-blue-600/20 hover:border-blue-500/40 border border-transparent text-gray-300 hover:text-white transition-colors flex items-center justify-between group"
               >
                 <div className="flex items-center gap-2 truncate">
                   <span className="w-5 h-5 rounded-md bg-gray-800 group-hover:bg-blue-600/50 flex items-center justify-center font-mono text-[11px] text-gray-400 group-hover:text-white">
@@ -962,7 +1010,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
         </div>
       )}
 
-      {/* 4. 메인 방송용 서브픽셀(Sub-pixel) 스크롤 트랙 */}
+      {/* 4. 메인 방송용 서브픽셀(Sub-pixel) 스크롤 트랙 (단일 이벤트 위임 + 단어별 알파 합성 스택 0개) */}
       <div
         style={{
           paddingLeft: `${settings.marginHorizontal}%`,
@@ -973,7 +1021,10 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       >
         <div
           ref={contentTrackRef}
-          className="relative z-10 will-change-transform"
+          onClick={handleTrackClick}
+          onMouseOver={handleTrackMouseOver}
+          onMouseLeave={handleTrackMouseLeave}
+          className="relative z-10"
           style={{
             paddingTop: `calc(${settings.guidePosition}vh - ${Math.round(lineHeightPx / 2)}px)`,
             paddingBottom: `calc(${100 - settings.guidePosition + 25}vh)`,
@@ -982,110 +1033,91 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             fontWeight: 600,
             letterSpacing: '-0.02em',
             wordBreak: 'keep-all',
+            backfaceVisibility: 'hidden',
           }}
         >
           {tokens.length === 0 ? (
-            <div className="flex flex-col items-center justify-center text-center py-12 opacity-60">
+            <div className="flex flex-col items-center justify-center text-center py-12 text-gray-400">
               <p className="text-2xl font-bold mb-2">대본 내용이 비어 있습니다</p>
               <p className="text-base font-normal">좌측 상단의 &apos;대본 편집&apos; 버튼을 눌러 발표 대본을 입력해 주세요.</p>
             </div>
           ) : (
             lines.map((line) => {
-            // 1) 챕터 구분 헤더 라인
-            if (line.isChapterHeading && line.chapterTitle) {
+              // 1) 챕터 구분 헤더 라인
+              if (line.isChapterHeading && line.chapterTitle) {
+                return (
+                  <div
+                    key={`chap-line-${line.lineIndex}`}
+                    className="flex items-center gap-2 text-blue-400 font-bold text-base tracking-wide border-b border-blue-500/30 pb-1.5 mb-4 mt-6 select-none"
+                  >
+                    <Bookmark className="w-4 h-4 text-blue-400 flex-shrink-0" />
+                    <span>{line.chapterTitle}</span>
+                  </div>
+                );
+              }
+
+              // 2) 빈 줄
+              if (line.tokens.length === 0) {
+                return <div key={`empty-${line.lineIndex}`} className="h-[0.55em]" />;
+              }
+
+              // 3) 실제 읽는 문장 라인 (스크롤 중 호버 리렌더링/히트테스트 부하 제거)
               return (
                 <div
-                  key={`chap-line-${line.lineIndex}`}
-                  className="flex items-center gap-2 text-blue-400 font-bold text-base tracking-wide border-b border-blue-500/30 pb-1.5 mb-4 mt-6 select-none"
+                  key={`line-${line.lineIndex}`}
+                  data-first-token={line.tokens[0].index}
+                  className={`group relative cursor-pointer rounded-xl px-3 -mx-3 ${
+                    !isActivelyScrolling ? 'hover:bg-white/[0.06]' : ''
+                  }`}
+                  style={{ marginBottom: `${Math.round(settings.fontSize * 0.32)}px` }}
                 >
-                  <Bookmark className="w-4 h-4 text-blue-400 flex-shrink-0" />
-                  <span>{line.chapterTitle}</span>
+                  {/* 정지/대기 상태에서만 순수 CSS group-hover로 표시되는 시작 위치 배지 (React 리렌더링 0회!) */}
+                  {!isActivelyScrolling && (
+                    <div className="hidden group-hover:flex absolute -top-6 right-2 z-30 items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-sans font-semibold shadow-md pointer-events-none">
+                      <MousePointerClick className="w-3 h-3" />
+                      <span>여기서부터 시작 (클릭)</span>
+                    </div>
+                  )}
+
+                  {/* 토크형 촬영 화자 표시 배지 */}
+                  {line.speakerLabel && (
+                    <span
+                      className="inline-block mr-[0.4em] px-2.5 py-0.5 rounded-lg border font-bold align-middle text-[0.78em] select-none"
+                      style={{
+                        color: line.color || '#60a5fa',
+                        borderColor: line.color ? `${line.color}66` : 'rgba(96,165,250,0.4)',
+                        backgroundColor: line.color ? `${line.color}18` : 'rgba(59,130,246,0.15)',
+                      }}
+                    >
+                      {line.speakerLabel}
+                    </span>
+                  )}
+
+                  {line.tokens.map((tok) => (
+                    <span
+                      key={`tok-${tok.index}`}
+                      ref={(el) => (tokenElementsRef.current[tok.index] = el)}
+                      className={`inline-block mr-[0.32em] px-0.5 ${
+                        tok.isParenthetical
+                          ? 'italic text-gray-500 font-normal'
+                          : line.isNonSpokenInsert
+                          ? settings.theme === 'light'
+                            ? 'text-gray-500 font-normal'
+                            : 'text-gray-400 font-normal'
+                          : ''
+                      }`}
+                      style={
+                        !tok.isParenthetical && !line.isNonSpokenInsert && tok.color
+                          ? { color: tok.color }
+                          : undefined
+                      }
+                    >
+                      {tok.word}
+                    </span>
+                  ))}
                 </div>
               );
-            }
-
-            // 2) 빈 줄
-            if (line.tokens.length === 0) {
-              return <div key={`empty-${line.lineIndex}`} className="h-[0.55em]" />;
-            }
-
-            const isHovered = hoveredSentenceIdx === line.sentenceIndex;
-
-            // 3) 실제 읽는 문장 라인 (마우스를 올려 시작 위치 지정 및 클릭 시 즉시 해당 문장으로 정렬)
-            return (
-              <div
-                key={`line-${line.lineIndex}`}
-                ref={(el) => {
-                  if (el && line.sentenceIndex >= 0) {
-                    sentenceElementsRef.current.set(line.sentenceIndex, el);
-                  } else if (line.sentenceIndex >= 0) {
-                    sentenceElementsRef.current.delete(line.sentenceIndex);
-                  }
-                }}
-                onMouseEnter={() => {
-                  setHoveredSentenceIdx(line.sentenceIndex);
-                  if (onHoverTokenIndex) {
-                    onHoverTokenIndex(line.tokens[0].index);
-                  }
-                }}
-                onMouseLeave={() => {
-                  setHoveredSentenceIdx((prev) => (prev === line.sentenceIndex ? null : prev));
-                  if (onHoverTokenIndex) {
-                    onHoverTokenIndex(null);
-                  }
-                }}
-                onClick={() => {
-                  // 마우스로 클릭한 문장을 즉시 읽는 위치에 올리고, 강사가 읽기 시작하면 그 부분부터 스크롤!
-                  onSelectTokenIndex(line.tokens[0].index, true);
-                }}
-                className={`group relative cursor-pointer rounded-xl px-3 -mx-3 transition-colors duration-150 ${
-                  isHovered
-                    ? 'bg-emerald-500/[0.12] ring-1 ring-emerald-400/50'
-                    : 'hover:bg-white/[0.04]'
-                }`}
-                style={{ marginBottom: `${Math.round(settings.fontSize * 0.32)}px` }}
-              >
-                {/* 마우스를 문장 위에 올렸을 때 뜨는 '이 위치부터 시작' 안내 배지 */}
-                {isHovered && (
-                  <div className="absolute -top-6 right-2 z-30 flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-600/95 text-white text-[11px] font-sans font-semibold shadow-lg pointer-events-none">
-                    <MousePointerClick className="w-3 h-3" />
-                    <span>여기서부터 시작 (클릭)</span>
-                  </div>
-                )}
-
-                {/* 토크형 촬영 화자 표시 배지 (예: [진행자], [출연자A]) */}
-                {line.speakerLabel && (
-                  <span
-                    className="inline-block mr-[0.4em] px-2.5 py-0.5 rounded-lg border font-bold align-middle text-[0.78em] select-none"
-                    style={{
-                      color: line.color || '#60a5fa',
-                      borderColor: line.color ? `${line.color}66` : 'rgba(96,165,250,0.4)',
-                      backgroundColor: line.color ? `${line.color}18` : 'rgba(59,130,246,0.15)',
-                    }}
-                  >
-                    {line.speakerLabel}
-                  </span>
-                )}
-
-                {line.tokens.map((tok) => (
-                  <span
-                    key={`tok-${tok.index}`}
-                    ref={(el) => (tokenElementsRef.current[tok.index] = el)}
-                    className={`inline-block mr-[0.32em] px-0.5 rounded ${
-                      tok.isParenthetical
-                        ? 'opacity-60 italic text-gray-400 font-normal'
-                        : line.isNonSpokenInsert
-                        ? 'opacity-75 font-normal'
-                        : 'opacity-95'
-                    }`}
-                    style={!line.isNonSpokenInsert && tok.color ? { color: tok.color } : undefined}
-                  >
-                    {tok.word}
-                  </span>
-                ))}
-              </div>
-            );
-          })
+            })
           )}
         </div>
       </div>
