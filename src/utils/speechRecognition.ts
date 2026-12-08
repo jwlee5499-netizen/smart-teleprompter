@@ -1984,7 +1984,8 @@ function getNextSpokenIndex(tokens: WordToken[], fromIndex: number): number {
  * 공백을 무시한 연속 한국어 음절 스트림 매칭:
  * - "할 수 있습니다" <-> "할수있습니다", "AI 시대" <-> "에이아이시대", "2026년 변화" <-> "이천이십육년변화"
  *   처럼 띄어쓰기/숫자/영문약어 표기가 달라도 정확한 토큰 위치를 찾아냅니다.
- * - allowOneTypo=true일 때 8음절 이상 긴 구절에서 중간 1글자 오인식까지 보정해 장문 재동기화를 안정적으로 수행합니다.
+ * - minTokens: 반드시 최소 N개의 서로 다른 토큰에 걸쳐 일치해야 인정 (예: "팀장님께서" 1단어 5글자로
+ *   다음 문장/단락으로 조기 점프하는 버그를 원천 차단!)
  */
 function findSpacelessSyllableMatch(
   spokenWords: string[],
@@ -1992,6 +1993,7 @@ function findSpacelessSyllableMatch(
   rangeStart: number,
   rangeEnd: number,
   minChars: number,
+  minTokens: number = 1,
   allowOneTypo: boolean = false
 ): number | null {
   if (rangeStart > rangeEnd || spokenWords.length === 0) return null;
@@ -2021,14 +2023,32 @@ function findSpacelessSyllableMatch(
 
   if (scriptStream.length < minChars) return null;
 
+  const countDistinctTokens = (startCharPos: number, endCharPos: number): number => {
+    let count = 0;
+    let lastTok = -1;
+    for (let p = startCharPos; p <= endCharPos; p++) {
+      const t = charToTokenIdx[p];
+      if (t !== lastTok) {
+        count++;
+        lastTok = t;
+      }
+    }
+    return count;
+  };
+
   // 1) 최신 발화 끝부분 기준 가장 긴 정확 음절 일치 우선 탐색
   const maxProbeLen = Math.min(spokenJoined.length, 18);
   for (let len = maxProbeLen; len >= minChars; len--) {
     const probe = spokenJoined.slice(spokenJoined.length - len);
-    const pos = scriptStream.indexOf(probe);
-    if (pos !== -1) {
+    let searchFrom = 0;
+    while (searchFrom <= scriptStream.length - len) {
+      const pos = scriptStream.indexOf(probe, searchFrom);
+      if (pos === -1) break;
       const endCharPos = pos + len - 1;
-      return charToTokenIdx[endCharPos];
+      if (countDistinctTokens(pos, endCharPos) >= minTokens) {
+        return charToTokenIdx[endCharPos];
+      }
+      searchFrom = pos + 1;
     }
   }
 
@@ -2038,15 +2058,20 @@ function findSpacelessSyllableMatch(
       const probeLen = Math.min(spokenJoined.length - shift, 14);
       if (probeLen < minChars) break;
       const probe = spokenJoined.slice(spokenJoined.length - shift - probeLen, spokenJoined.length - shift);
-      const pos = scriptStream.indexOf(probe);
-      if (pos !== -1) {
+      let searchFrom = 0;
+      while (searchFrom <= scriptStream.length - probeLen) {
+        const pos = scriptStream.indexOf(probe, searchFrom);
+        if (pos === -1) break;
         const endCharPos = pos + probeLen - 1;
-        return charToTokenIdx[endCharPos];
+        if (countDistinctTokens(pos, endCharPos) >= minTokens) {
+          return charToTokenIdx[endCharPos];
+        }
+        searchFrom = pos + 1;
       }
     }
   }
 
-  // 3) 장문 재동기화 시 8음절 이상 구절에서 중간 1~2글자 오인식 보정 (앞 4음절 + 뒤 4음절 순서 앵커)
+  // 3) 장문 재동기화 시 9음절 이상 구절에서 중간 1~2글자 오인식 보정 (앞 4음절 + 뒤 4음절 순서 앵커)
   if (allowOneTypo && spokenJoined.length >= 9) {
     const tail = spokenJoined.slice(-14);
     const headAnchor = tail.slice(0, 4);
@@ -2061,8 +2086,10 @@ function findSpacelessSyllableMatch(
       const sub = scriptStream.slice(windowStart, windowEnd);
       const tRel = sub.indexOf(tailAnchor);
       if (tRel !== -1) {
-        const endCharPos = windowStart + tRel + 3;
-        return charToTokenIdx[Math.min(endCharPos, charToTokenIdx.length - 1)];
+        const endCharPos = Math.min(windowStart + tRel + 3, charToTokenIdx.length - 1);
+        if (countDistinctTokens(hPos, endCharPos) >= minTokens) {
+          return charToTokenIdx[endCharPos];
+        }
       }
       searchFrom = hPos + 1;
     }
@@ -2074,15 +2101,17 @@ function findSpacelessSyllableMatch(
 /**
  * 음성 인식된 텍스트와 대본 토큰을 스마트하게 매칭합니다.
  *
- * [핵심 원칙: 지역성 최우선 (Proximity Priority) + 비발화 삽입글 스킵 + 장문 자동 재동기화]
- * 1. 비발화 삽입글(인트로/바디/인써트/자막) 및 괄호 지문 완전 스킵:
- *    - 발표자가 읽지 않는 삽입 구간을 건너뛰고 실제 다음 발화 문장을 Zone 2로 직결합니다.
- * 2. Zone 1 (현재 문장) & Zone 2 (바로 다음 발화 문장):
- *    - 단어 매칭 + 공백 무시 음절 매칭(띄어쓰기/숫자/영문약어 대응)으로 빠르고 정확하게 추적합니다.
- * 3. Zone 3 (확장 전방 탐색 +120어절):
- *    - 3어절 연속 일치 또는 6음절 이상 공백 무시 연속 일치로 생략·삽입 구간을 매끄럽게 통과합니다.
- * 4. Zone 4 (긴 대본 자동 재동기화 — missedStreak >= 3일 때 +350~+900어절 광역 스캔):
- *    - 애드리브나 여러 문단 건너뛰기로 크게 벌어져도 8음절 이상 고유 구절 또는 3개 핵심 내용어로 즉시 현재 위치를 되찾습니다.
+ * [핵심 원칙: 엄격한 현재 문장 완독 보호 + 비발화 삽입글 스킵 + 장문 자동 재동기화]
+ * 1. 현재 문장 완독 보호(Premature Jump Shield):
+ *    - 현재 문장에서 이미 읽은 단어(예: "팀장")가 STT 버퍼에 남아 있어도 다음 문장이나 문장 끝의
+ *      동일 단어("팀장")로 절대 조기 점프하지 않습니다.
+ *    - 한 문장 내 단일 단어 매칭은 최대 +4 발화 어절 이내(최신 2어절 기준)로 제한해 문장 중간 건너뛰기를 차단합니다.
+ * 2. Zone 2 (바로 다음 발화 문장):
+ *    - 현재 문장에 아직 3어절 이상 남아 있을 때는 다음 문장으로 넘어가려면 반드시 3어절 연속 일치
+ *      또는 현재 문장에 없는 새로운 2어절(최신 2어절 기준) 일치가 필요합니다.
+ *    - 공백 무시 음절 매칭은 반드시 2개 이상 서로 다른 토큰에 걸쳐 일치해야 인정합니다.
+ * 3. Zone 3 (확장 전방 탐색 +120어절) & Zone 4 (긴 대본 광역 재동기화):
+ *    - 3어절 연속 일치 또는 3토큰 이상 걸친 8~10음절 공백 무시 앵커만 허용하여 오점프를 원천 차단합니다.
  */
 export function findMatchingTokenIndex(
   spokenPhrase: string,
@@ -2107,8 +2136,16 @@ export function findMatchingTokenIndex(
 
   if (startIdx >= tokens.length) return null;
 
-  // 2. 현재 문장 및 다음 실제 발화 문장의 인덱스 경계 계산
+  // 2. 현재 문장의 시작~끝 및 다음 실제 발화 문장의 인덱스 경계 계산
   const currentSentenceIdx = tokens[startIdx].sentenceIndex;
+  let currentSentenceStart = startIdx;
+  while (
+    currentSentenceStart > 0 &&
+    tokens[currentSentenceStart - 1].sentenceIndex === currentSentenceIdx
+  ) {
+    currentSentenceStart--;
+  }
+
   let currentSentenceEnd = startIdx;
   while (
     currentSentenceEnd + 1 < tokens.length &&
@@ -2118,6 +2155,34 @@ export function findMatchingTokenIndex(
   }
 
   const zone1End = currentSentenceEnd;
+
+  // 현재 문장에서 아직 읽지 않고 남아 있는 발화 어절 수 계산
+  let lastSpokenInCurrentSentence = currentSentenceEnd;
+  while (
+    lastSpokenInCurrentSentence > startIdx &&
+    isSkippableToken(tokens[lastSpokenInCurrentSentence])
+  ) {
+    lastSpokenInCurrentSentence--;
+  }
+  let remainingSpokenInCurrent = 0;
+  for (let i = startIdx + 1; i <= lastSpokenInCurrentSentence; i++) {
+    if (!isSkippableToken(tokens[i])) remainingSpokenInCurrent++;
+  }
+
+  // 헬퍼: 해당 발화 단어가 현재 문장의 이미 읽은 구간(currentSentenceStart..startIdx)에 등장했는지 확인
+  // (예: 현재 문장 앞쪽의 "김 팀장"이 버퍼에 남아 다음 문장의 "김 팀장"으로 오점프하는 현상 차단 — 1글자 성씨 포함)
+  const isWordInCurrentAlreadyRead = (word: string): boolean => {
+    if (!word) return false;
+    for (let i = currentSentenceStart; i <= startIdx; i++) {
+      if (isSkippableToken(tokens[i])) continue;
+      if (word.length === 1) {
+        if (tokens[i].cleanWord === word) return true;
+      } else if (isTokenMatch(tokens[i], word)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   // 다음 실제 발화 문장(Zone 2)의 경계 계산 (괄호 지문 및 인트로/바디/인써트/자막 줄은 모두 건너뜀!)
   let nextSentenceStart = -1;
@@ -2202,37 +2267,115 @@ export function findMatchingTokenIndex(
     }
   }
 
-  // 1-C) Zone 1 내 공백 무시 음절 일치 (4음절 이상 — 띄어쓰기 차이 즉시 보정)
-  const zone1SyllableHit = findSpacelessSyllableMatch(spokenWords.slice(-5), tokens, startIdx, zone1End, 4, false);
-  if (zone1SyllableHit !== null) {
-    return zone1SyllableHit;
+  // 1-C) Zone 1 내 공백 무시 음절 일치
+  // - 2토큰 이상 걸친 일치(띄어쓰기 보정)는 현재 문장 전체에서 허용
+  const zone1MultiTokSyllable = findSpacelessSyllableMatch(
+    spokenWords.slice(-4),
+    tokens,
+    startIdx,
+    zone1End,
+    4,
+    2,
+    false
+  );
+  if (zone1MultiTokSyllable !== null) {
+    return zone1MultiTokSyllable;
   }
 
-  // 1-D) Zone 1 내 단일 단어 일치
-  const latestSpoken = spokenWords.slice(-4);
-  for (let s = latestSpoken.length - 1; s >= 0; s--) {
-    const spWord = latestSpoken[s];
+  // 현재 문장 잔여 보호 쉴드 (1글자 간투사 "어/음/아" 제외한 최신 유효 단어 기준)
+  const newestSpokenWord = spokenWords[spokenWords.length - 1];
+  let newestContentWord = newestSpokenWord;
+  for (let s = spokenWords.length - 1; s >= Math.max(0, spokenWords.length - 2); s--) {
+    if (spokenWords[s].length >= 2) {
+      newestContentWord = spokenWords[s];
+      break;
+    }
+  }
+  const isStaleCurrentSentenceWord =
+    remainingSpokenInCurrent > 0 && isWordInCurrentAlreadyRead(newestContentWord);
+
+  // 헬퍼: Zone 2(바로 다음 발화 문장)에서 최신 3어절 연속 일치 검사
+  // (현재 문장이 남아 있을 때 3어절 모두가 현재 문장 기소비 구간과 겹치면 점프 차단)
+  const findZone2ThreeWordMatch = (): number | null => {
+    if (nextSentenceStart === -1 || nextSentenceEnd < nextSentenceStart) return null;
+    if (spokenWords.length < 3) return null;
+    const tailFor3 = spokenWords.slice(-4);
+    for (let s = tailFor3.length - 3; s >= 0; s--) {
+      const w1 = tailFor3[s];
+      const w2 = tailFor3[s + 1];
+      const w3 = tailFor3[s + 2];
+      if (w1.length < 2 && w2.length < 2) continue;
+      if (
+        remainingSpokenInCurrent >= 2 &&
+        isWordInCurrentAlreadyRead(w1) &&
+        isWordInCurrentAlreadyRead(w2) &&
+        isWordInCurrentAlreadyRead(w3)
+      ) {
+        continue;
+      }
+
+      for (let i = nextSentenceStart; i <= nextSentenceEnd - 2; i++) {
+        if (isSkippableToken(tokens[i])) continue;
+        if (isTokenMatch(tokens[i], w1)) {
+          const j = getNextSpokenIndex(tokens, i + 1);
+          if (j <= nextSentenceEnd && isTokenMatch(tokens[j], w2)) {
+            const k = getNextSpokenIndex(tokens, j + 1);
+            if (k <= nextSentenceEnd && isTokenMatch(tokens[k], w3)) {
+              return k;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  // 현재 문장에서 2~3어절 연속 일치가 없었던 경우, 다음 문장에서 새로운 3어절 연속 일치가 나오면 의도적 건너뛰기로 우선 인식
+  const strongZone2Hit = findZone2ThreeWordMatch();
+  if (strongZone2Hit !== null) {
+    return strongZone2Hit;
+  }
+
+  // 1-D) Zone 1 내 단일 단어 근거리 일치 (최신 2어절만 사용 + 전방 최대 4 발화 어절 이내로 엄격 제한!)
+  // 긴 문장 앞쪽의 "팀장"을 읽었을 때 같은 문장 끝쪽의 "팀장"으로 건너뛰는 현상을 원천 차단합니다.
+  let localWindowEnd = startIdx;
+  let localSpokenSteps = 0;
+  for (let i = startIdx; i <= zone1End; i++) {
+    localWindowEnd = i;
+    if (i > startIdx && !isSkippableToken(tokens[i])) {
+      localSpokenSteps++;
+      if (localSpokenSteps >= 4) break;
+    }
+  }
+
+  const latestTwoSpoken = spokenWords.slice(-2);
+  for (let s = latestTwoSpoken.length - 1; s >= 0; s--) {
+    const spWord = latestTwoSpoken[s];
     if (spWord.length < 2) continue;
     const isStopword = KOREAN_STOPWORDS.has(spWord);
+    // 방금 직전에 이미 소비한 단어(s === 0, 최신 바로 앞 단어)는 startIdx보다 앞으로 점프하는 데 쓰지 않음
+    if (s === 0 && latestTwoSpoken.length === 2 && isWordInCurrentAlreadyRead(spWord)) {
+      continue;
+    }
 
-    for (let i = startIdx; i <= zone1End; i++) {
+    for (let i = startIdx; i <= localWindowEnd; i++) {
       if (isSkippableToken(tokens[i])) continue;
-      if (isStopword && i - startIdx > 4) break;
+      if (isStopword && i - startIdx > 2) break;
       if (isTokenMatch(tokens[i], spWord)) {
         return i;
       }
     }
   }
 
-  // 1-E) Zone 1 내 띄어쓰기 단일 단어 결합
-  for (let s = spokenWords.length - 1; s >= Math.max(0, spokenWords.length - 3); s--) {
-    const spWord = spokenWords[s];
+  // 1-E) Zone 1 근거리 띄어쓰기 단일 단어 결합 ("인공지능" <-> "인공 지능", localWindowEnd 이내)
+  for (let s = latestTwoSpoken.length - 1; s >= 0; s--) {
+    const spWord = latestTwoSpoken[s];
     if (spWord.length < 3) continue;
 
-    for (let i = startIdx; i <= zone1End - 1; i++) {
+    for (let i = startIdx; i <= localWindowEnd - 1; i++) {
       if (isSkippableToken(tokens[i])) continue;
-      let j = getNextSpokenIndex(tokens, i + 1);
-      if (j <= zone1End) {
+      const j = getNextSpokenIndex(tokens, i + 1);
+      if (j <= localWindowEnd) {
         const combined = tokens[i].cleanWord + tokens[j].cleanWord;
         if (combined === spWord || isKoreanWordSimilar(combined, spWord)) {
           return j;
@@ -2248,47 +2391,35 @@ export function findMatchingTokenIndex(
   const activeRecentSpoken = spokenWords.slice(-5);
 
   if (nextSentenceStart !== -1 && nextSentenceEnd >= nextSentenceStart) {
-    // 2-A) 바로 아래 발화 문장에서 3어절 연속 일치
-    if (activeRecentSpoken.length >= 3) {
-      for (let s = activeRecentSpoken.length - 3; s >= 0; s--) {
-        const w1 = activeRecentSpoken[s];
-        const w2 = activeRecentSpoken[s + 1];
-        const w3 = activeRecentSpoken[s + 2];
-        if (w1.length < 2 && w2.length < 2) continue;
 
-        for (let i = nextSentenceStart; i <= nextSentenceEnd - 2; i++) {
-          if (isSkippableToken(tokens[i])) continue;
-          if (isTokenMatch(tokens[i], w1)) {
-            let j = getNextSpokenIndex(tokens, i + 1);
-            if (j <= nextSentenceEnd && isTokenMatch(tokens[j], w2)) {
-              let k = getNextSpokenIndex(tokens, j + 1);
-              if (k <= nextSentenceEnd && isTokenMatch(tokens[k], w3)) {
-                return k;
-              }
-            }
-          }
-        }
-      }
-    }
+    // 2-B) 바로 아래 발화 문장에서 2어절 연속 일치:
+    // ★ 반드시 '가장 최근에 발화한 마지막 2어절(spokenWords.slice(-2))'만 검사!
+    // ★ 또한 현재 문장에 아직 2어절 이상 남아 있을 때는, 그 2어절 중 최소 1어절은
+    //    현재 문장 이미 읽은 부분에 없던 '새로운 단어'여야 함 ("우리 팀장님이" 반복 조기 점프 완전 차단!)
+    if (!isStaleCurrentSentenceWord && spokenWords.length >= 2) {
+      const w1 = spokenWords[spokenWords.length - 2];
+      const w2 = spokenWords[spokenWords.length - 1];
+      const bothAlreadyInCurrent =
+        remainingSpokenInCurrent >= 2 &&
+        isWordInCurrentAlreadyRead(w1) &&
+        isWordInCurrentAlreadyRead(w2);
 
-    // 2-B) 바로 아래 발화 문장에서 2어절 연속 일치
-    if (activeRecentSpoken.length >= 2) {
-      for (let s = activeRecentSpoken.length - 2; s >= 0; s--) {
-        const w1 = activeRecentSpoken[s];
-        const w2 = activeRecentSpoken[s + 1];
-        if (w1.length < 2 || w2.length < 2) continue;
-        if (KOREAN_STOPWORDS.has(w1) && KOREAN_STOPWORDS.has(w2)) continue;
-
+      if (
+        !bothAlreadyInCurrent &&
+        w1.length >= 2 &&
+        w2.length >= 2 &&
+        !(KOREAN_STOPWORDS.has(w1) && KOREAN_STOPWORDS.has(w2))
+      ) {
         for (let i = nextSentenceStart; i <= nextSentenceEnd - 1; i++) {
           if (isSkippableToken(tokens[i])) continue;
-          let j = getNextSpokenIndex(tokens, i + 1);
+          const j = getNextSpokenIndex(tokens, i + 1);
           if (isTokenMatch(tokens[i], w1) && j <= nextSentenceEnd && isTokenMatch(tokens[j], w2)) {
             return j;
           }
           if (j <= nextSentenceEnd) {
             const combinedW1 = tokens[i].cleanWord + tokens[j].cleanWord;
             if (combinedW1 === w1 || isKoreanWordSimilar(combinedW1, w1)) {
-              let k = getNextSpokenIndex(tokens, j + 1);
+              const k = getNextSpokenIndex(tokens, j + 1);
               if (k <= nextSentenceEnd && isTokenMatch(tokens[k], w2)) {
                 return k;
               }
@@ -2298,53 +2429,58 @@ export function findMatchingTokenIndex(
       }
     }
 
-    // 2-C) 바로 아래 발화 문장에서 공백 무시 5음절 이상 일치 (띄어쓰기/숫자/영문 약어 오차 완벽 대응)
-    const zone2SyllableHit = findSpacelessSyllableMatch(
-      activeRecentSpoken,
-      tokens,
-      nextSentenceStart,
-      nextSentenceEnd,
-      5,
-      false
-    );
-    if (zone2SyllableHit !== null) {
-      return zone2SyllableHit;
+    // 2-C) 바로 아래 발화 문장에서 공백 무시 6음절 이상 + 최소 2개 토큰 일치
+    // (단일 5~6글자 단어 "팀장님께서" 하나로는 절대 Zone 2가 발동하지 않음!)
+    if (!isStaleCurrentSentenceWord) {
+      const zone2SyllableHit = findSpacelessSyllableMatch(
+        spokenWords.slice(-3),
+        tokens,
+        nextSentenceStart,
+        nextSentenceEnd,
+        6,
+        2,
+        false
+      );
+      if (zone2SyllableHit !== null) {
+        return zone2SyllableHit;
+      }
     }
 
-    // 2-D) 현재 문장 마지막 발화 어절까지 완독된 경우 다음 발화 문장의 첫 1~2단어 단일 매칭 허용
-    let lastSpokenInCurrentSentence = currentSentenceEnd;
-    while (
-      lastSpokenInCurrentSentence > startIdx &&
-      isSkippableToken(tokens[lastSpokenInCurrentSentence])
-    ) {
-      lastSpokenInCurrentSentence--;
-    }
-
+    // 2-D) 현재 문장 마지막 발화 어절까지 완독된 경우에만 다음 발화 문장의 첫 1~2단어 단일 매칭 허용
+    // (반드시 최신 1어절만 검사하여 직전 문장 단어 재매칭 차단!)
     const nextSentenceFirstSpoken = getNextSpokenIndex(tokens, nextSentenceStart);
     const nextSentenceSecondSpoken = getNextSpokenIndex(tokens, nextSentenceFirstSpoken + 1);
-    if (startIdx >= lastSpokenInCurrentSentence && nextSentenceFirstSpoken <= nextSentenceEnd) {
-      for (let s = activeRecentSpoken.length - 1; s >= 0; s--) {
-        const spWord = activeRecentSpoken[s];
-        if (spWord.length < 2 || KOREAN_STOPWORDS.has(spWord)) continue;
-        if (isTokenMatch(tokens[nextSentenceFirstSpoken], spWord)) {
-          return nextSentenceFirstSpoken;
-        }
-        if (
-          nextSentenceSecondSpoken <= nextSentenceEnd &&
-          spWord.length >= 3 &&
-          isTokenMatch(tokens[nextSentenceSecondSpoken], spWord)
-        ) {
-          return nextSentenceSecondSpoken;
-        }
+    if (
+      remainingSpokenInCurrent === 0 &&
+      nextSentenceFirstSpoken <= nextSentenceEnd &&
+      newestSpokenWord.length >= 2 &&
+      !KOREAN_STOPWORDS.has(newestSpokenWord) &&
+      !isWordInCurrentAlreadyRead(newestSpokenWord)
+    ) {
+      if (isTokenMatch(tokens[nextSentenceFirstSpoken], newestSpokenWord)) {
+        return nextSentenceFirstSpoken;
+      }
+      if (
+        nextSentenceSecondSpoken <= nextSentenceEnd &&
+        newestSpokenWord.length >= 3 &&
+        isTokenMatch(tokens[nextSentenceSecondSpoken], newestSpokenWord)
+      ) {
+        return nextSentenceSecondSpoken;
       }
     }
   }
 
+  // 현재 문장 앞부분에서 방금 읽은 단어("팀장")가 다시 들어온 상태라면 Zone 3/4로 절대 넘어가지 않음
+  if (isStaleCurrentSentenceWord && missedStreak < 3) {
+    return null;
+  }
+
   // =========================================================================
   // [3단계: Zone 3 - 확장 전방 탐색 (+120 발화 토큰, 비발화 삽입글 스킵)]
+  // ★ 엄격 규칙: 2문장 이상 앞으로 점프하려면 반드시 3어절 연속 일치 또는
+  //   최소 3개 토큰에 걸친 8음절 이상 공백 무시 일치만 허용! (2어절 느슨한 점프 제거)
   // =========================================================================
   const zone3Start = nextSentenceEnd !== -1 ? nextSentenceEnd + 1 : currentSentenceEnd + 2;
-  // 비발화 삽입글을 제외한 실제 발화 토큰 120개 앞까지 범위 산정
   let zone3End = zone3Start - 1;
   let spokenBudget = 0;
   for (let i = zone3Start; i < tokens.length && spokenBudget < 120; i++) {
@@ -2353,7 +2489,7 @@ export function findMatchingTokenIndex(
   }
 
   if (zone3Start <= zone3End) {
-    // 3-A) 3어절 연속 일치 (중간 비발화/괄호 스킵)
+    // 3-A) 3어절 연속 일치 (최신 5어절 범위 내, 중간 비발화/괄호 스킵)
     if (activeRecentSpoken.length >= 3) {
       for (let s = activeRecentSpoken.length - 3; s >= 0; s--) {
         const w1 = activeRecentSpoken[s];
@@ -2378,48 +2514,25 @@ export function findMatchingTokenIndex(
       }
     }
 
-    // 3-B) 공백 무시 6음절 이상 연속 일치 (띄어쓰기/숫자/영문 변형에도 1~2문단 건너뛰기 즉시 복구)
+    // 3-B) 공백 무시 8음절 이상 + 최소 3개 토큰 연속 일치 (단일 긴 단어·2단어 중복 오점프 완전 차단)
     const zone3SyllableHit = findSpacelessSyllableMatch(
-      spokenWords.slice(-7),
+      spokenWords.slice(-6),
       tokens,
       zone3Start,
       zone3End,
-      6,
+      8,
+      3,
       false
     );
     if (zone3SyllableHit !== null) {
       return zone3SyllableHit;
     }
-
-    // 3-C) 중간 1단어 오인식/생략 허용 2개 핵심 내용어(총 5글자 이상) 순서 매칭 (거리 4토큰 이내)
-    const recentContentWords = activeRecentSpoken.filter(
-      (w) => w.length >= 2 && !KOREAN_STOPWORDS.has(w)
-    );
-    if (recentContentWords.length >= 2) {
-      const cw1 = recentContentWords[recentContentWords.length - 2];
-      const cw2 = recentContentWords[recentContentWords.length - 1];
-      if (cw1.length + cw2.length >= 5) {
-        for (let i = zone3Start; i <= zone3End - 1; i++) {
-          if (isSkippableToken(tokens[i])) continue;
-          if (isTokenMatch(tokens[i], cw1)) {
-            let steps = 0;
-            for (let j = i + 1; j <= zone3End && steps < 4; j++) {
-              if (isSkippableToken(tokens[j])) continue;
-              steps++;
-              if (isTokenMatch(tokens[j], cw2)) {
-                return j;
-              }
-            }
-          }
-        }
-      }
-    }
   }
 
   // =========================================================================
   // [4단계: Zone 4 - 긴 대본 자동 광역 재동기화 (missedStreak >= 3일 때 발동)]
-  // 애드리브나 여러 문단 생략으로 추적 위치가 크게 벌어졌을 때 +350 ~ +900 발화 토큰까지
-  // 고신뢰 8음절 이상 공백 무시 앵커(1음절 오인식 보정 포함)로 현재 위치를 정확히 재포착!
+  // 애드리브나 여러 문단 생략으로 추적 위치가 크게 벌어졌을 때 +400 ~ 끝까지
+  // 고신뢰 10음절 이상 + 최소 3개 토큰 앵커(1음절 오인식 보정 포함)로 현재 위치를 정확히 재포착!
   // =========================================================================
   if (missedStreak >= 3 && zone3End + 1 < tokens.length) {
     const deepBudget = missedStreak >= 6 ? tokens.length : 400;
@@ -2432,13 +2545,14 @@ export function findMatchingTokenIndex(
     }
 
     if (zone4Start <= zone4End) {
-      // 4-A) 8음절 이상 공백 무시 앵커 (1글자 오인식 보정 허용)
+      // 4-A) 10음절 이상 + 최소 3개 토큰 공백 무시 앵커 (1글자 오인식 보정 허용)
       const deepSyllableHit = findSpacelessSyllableMatch(
         spokenWords.slice(-10),
         tokens,
         zone4Start,
         zone4End,
-        8,
+        10,
+        3,
         true
       );
       if (deepSyllableHit !== null) {
@@ -2530,12 +2644,12 @@ export class SpeechTracker {
         const rawWords = rawTranscript.split(/\s+/).filter(Boolean);
         const now = performance.now();
 
-        // Chrome isFinal 경계 직후 1~3어절짜리 짧은 새 구절이 들어오면 직전 문장 끝 3어절을 붙여 문맥 끊김 방지
+        // Chrome isFinal 경계 직후 1~2어절짜리 짧은 새 구절이 들어오면 직전 문장 끝 2어절만 1.8초 이내로 보강
         let effectiveWords = rawWords;
         if (
-          rawWords.length < 4 &&
+          rawWords.length <= 2 &&
           this.lastFinalTailWords.length > 0 &&
-          now - this.lastFinalTime < 3500
+          now - this.lastFinalTime < 1800
         ) {
           effectiveWords = [...this.lastFinalTailWords, ...rawWords];
         }
@@ -2551,7 +2665,7 @@ export class SpeechTracker {
         } else {
           this.lastInterimTranscript = '';
           this.lastInterimEmitTime = now;
-          this.lastFinalTailWords = rawWords.slice(-3);
+          this.lastFinalTailWords = rawWords.slice(-2);
           this.lastFinalTime = now;
         }
 
