@@ -1,6 +1,12 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Script, PrompterSettings, PrompterMode, CloudSyncConfig, PrompterBackupPayload } from './types';
-import { tokenizeScript, findMatchingTokenIndex, SpeechTracker, globalAudioState } from './utils/speechRecognition';
+import {
+  tokenizeScript,
+  findMatchingTokenIndex,
+  isSkippableToken,
+  SpeechTracker,
+  globalAudioState,
+} from './utils/speechRecognition';
 import {
   loadCloudSyncConfig,
   saveCloudSyncConfig,
@@ -141,6 +147,23 @@ export function App() {
   const hoveredTokenIndexRef = useRef<number | null>(null);
   const lastManualJumpTimeRef = useRef<number>(0);
   const missedMatchStreakRef = useRef<number>(0);
+  const lastMatchWallTimeRef = useRef<number>(0);
+  const lastMissIncrementTimeRef = useRef<number>(0);
+  const lastSentenceAdvanceTimeRef = useRef<number>(0);
+  const pendingFarJumpRef = useRef<{
+    tokenIdx: number;
+    sentenceIdx: number;
+    time: number;
+  } | null>(null);
+
+  const resetVoiceJumpLocks = useCallback(() => {
+    missedMatchStreakRef.current = 0;
+    lastMatchWallTimeRef.current = 0;
+    lastMissIncrementTimeRef.current = 0;
+    lastSentenceAdvanceTimeRef.current = 0;
+    pendingFarJumpRef.current = null;
+    speechTrackerRef.current?.clearContextTail();
+  }, []);
 
   // Active Script
   const activeScript = scripts.find((s) => s.id === currentScriptId) || scripts[0];
@@ -178,14 +201,14 @@ export function App() {
     if (targetSentence && targetSentence.tokens.length > 0) {
       const targetTokenIdx = targetSentence.tokens[0].index;
       lastManualJumpTimeRef.current = performance.now();
-      missedMatchStreakRef.current = 0;
+      resetVoiceJumpLocks();
       tokenIndexRef.current = targetTokenIdx;
       hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(targetTokenIdx);
       setHasSpokenStarted(false);
       setManualJumpRevision((r) => r + 1);
     }
-  }, [getCurrentSentenceIndex, sentenceLines]);
+  }, [getCurrentSentenceIndex, sentenceLines, resetVoiceJumpLocks]);
 
   // 오른쪽 화살표(→): 한 문장 아래로 이동
   const handleAdvanceLine = useCallback(() => {
@@ -198,14 +221,14 @@ export function App() {
     if (targetSentence && targetSentence.tokens.length > 0) {
       const targetTokenIdx = targetSentence.tokens[0].index;
       lastManualJumpTimeRef.current = performance.now();
-      missedMatchStreakRef.current = 0;
+      resetVoiceJumpLocks();
       tokenIndexRef.current = targetTokenIdx;
       hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(targetTokenIdx);
       setHasSpokenStarted(false);
       setManualJumpRevision((r) => r + 1);
     }
-  }, [getCurrentSentenceIndex, sentenceLines]);
+  }, [getCurrentSentenceIndex, sentenceLines, resetVoiceJumpLocks]);
 
   // Save scripts to localStorage safely
   useEffect(() => {
@@ -332,23 +355,108 @@ export function App() {
 
     setSpeechError(null);
     tracker.start(
-      (transcript: string) => {
-        // Ignore stale recognition events right after manual sentence jump (←)
-        if (performance.now() - lastManualJumpTimeRef.current < 650) {
+      (transcript: string, isFinal: boolean) => {
+        const now = performance.now();
+        // Ignore stale recognition events right after manual sentence jump (← / → / click)
+        if (now - lastManualJumpTimeRef.current < 650) {
           return;
         }
 
+        // 실제 경과 시간 기반 유효 미매칭 횟수 계산:
+        // Chrome interim 이벤트가 50~100ms 간격으로 쏟아질 때 0.2초 만에 missedStreak가 4로 치솟아
+        // 2~3문장 아래(Zone 3/4)가 열리는 현상을 물리적으로 차단합니다!
+        let effectiveMissedStreak = missedMatchStreakRef.current;
+        if (lastMatchWallTimeRef.current > 0) {
+          const sinceLastMatch = now - lastMatchWallTimeRef.current;
+          if (sinceLastMatch < 1500) {
+            effectiveMissedStreak = Math.min(effectiveMissedStreak, 1);
+          } else if (sinceLastMatch < 2800) {
+            effectiveMissedStreak = Math.min(effectiveMissedStreak, 3);
+          }
+        }
+
+        const curIdx = tokenIndexRef.current;
         const matchIdx = findMatchingTokenIndex(
           transcript,
           tokens,
-          tokenIndexRef.current,
-          missedMatchStreakRef.current
+          curIdx,
+          effectiveMissedStreak
         );
-        if (matchIdx !== null && matchIdx >= tokenIndexRef.current) {
-          const jumpDist = matchIdx - tokenIndexRef.current;
+
+        if (matchIdx !== null && matchIdx >= curIdx) {
+          // 현재 위치에서 매칭 위치 사이에 건너뛴 '실제 발화 문장' 개수(spokenSentDelta) 계산
+          // (인써트/자막/챕터 같은 비발화 줄만 사이에 있는 경우는 spokenSentDelta === 1로 정상 처리)
+          let curSpokenIdx = curIdx;
+          while (curSpokenIdx < tokens.length && isSkippableToken(tokens[curSpokenIdx])) {
+            curSpokenIdx++;
+          }
+          const baseSent =
+            tokens[curSpokenIdx]?.sentenceIndex ?? tokens[curIdx]?.sentenceIndex ?? 0;
+          const targetSent = tokens[matchIdx]?.sentenceIndex ?? baseSent;
+
+          let spokenSentDelta = 0;
+          if (targetSent > baseSent) {
+            let lastCountedSent = baseSent;
+            for (let k = curSpokenIdx + 1; k <= matchIdx; k++) {
+              const tok = tokens[k];
+              if (!tok || isSkippableToken(tok)) continue;
+              if (tok.sentenceIndex > lastCountedSent) {
+                spokenSentDelta++;
+                lastCountedSent = tok.sentenceIndex;
+              }
+            }
+          }
+
+          // [안전장치 A: 850ms 문장 전환 최소 체류 락 (Cross-Sentence Cascade Lock)]
+          // 새 문장에 막 진입한 직후 850ms 이내에는 연속된 interim 패킷이 S1 -> S2 -> S3로
+          // 연쇄 점프하지 못하도록 다음 문장 이동을 차단합니다.
+          if (
+            spokenSentDelta >= 1 &&
+            lastSentenceAdvanceTimeRef.current > 0 &&
+            now - lastSentenceAdvanceTimeRef.current < 850
+          ) {
+            return;
+          }
+
+          // [안전장치 B: 2문장 이상 원거리 점프 2단계 전진 확정 (2-Step Far-Jump Confirmation)]
+          // 설령 2.8초 이상 매칭이 멈춘 뒤 2~3문장 아래에서 4어절이 일치했더라도 즉시 스크롤하지 않고,
+          // 같은 목표 문장 구간에서 한 번 더 앞으로 전진하는 후속 발화가 확인될 때만 재동기화합니다!
+          if (spokenSentDelta >= 2) {
+            const pending = pendingFarJumpRef.current;
+            const isConfirmedBySecondStep =
+              pending !== null &&
+              now - pending.time <= 3800 &&
+              targetSent >= pending.sentenceIdx &&
+              targetSent <= pending.sentenceIdx + 1 &&
+              matchIdx > pending.tokenIdx;
+
+            if (!isConfirmedBySecondStep) {
+              pendingFarJumpRef.current = {
+                tokenIdx: matchIdx,
+                sentenceIdx: targetSent,
+                time: now,
+              };
+              globalAudioState.matchStatus = 'resyncing';
+              return;
+            }
+            pendingFarJumpRef.current = null;
+          } else {
+            pendingFarJumpRef.current = null;
+          }
+
+          if (targetSent > baseSent) {
+            lastSentenceAdvanceTimeRef.current = now;
+            // 이전 문장 끝 어절이 새 문장 짧은 interim 앞에 붙어 오점프를 유발하지 않도록 꼬리 버퍼 초기화
+            tracker.clearContextTail();
+          }
+
+          const jumpDist = matchIdx - curIdx;
           tokenIndexRef.current = matchIdx;
+          lastMatchWallTimeRef.current = now;
           missedMatchStreakRef.current = 0;
-          globalAudioState.matchStatus = jumpDist >= 15 ? 'resyncing' : 'matched';
+          globalAudioState.matchStatus =
+            spokenSentDelta >= 2 || jumpDist >= 15 ? 'resyncing' : 'matched';
+
           // 첫 발화 전환 시에만 단 1회 React 상태 갱신, 이후 발화 중에는 리렌더링 0회로 명령형 엔진에 직결!
           if (!hasSpokenStartedRef.current) {
             hasSpokenStartedRef.current = true;
@@ -358,9 +466,13 @@ export function App() {
             speechMatchHandlerRef.current(matchIdx);
           }
         } else {
-          missedMatchStreakRef.current = Math.min(20, missedMatchStreakRef.current + 1);
+          // 50ms 단위로 들어오는 부분 음절 interim마다 카운트가 폭증하지 않도록 650ms 간격(또는 문장 확정 시)으로만 누적
+          if (isFinal || now - lastMissIncrementTimeRef.current >= 650) {
+            missedMatchStreakRef.current = Math.min(20, missedMatchStreakRef.current + 1);
+            lastMissIncrementTimeRef.current = now;
+          }
           globalAudioState.matchStatus =
-            missedMatchStreakRef.current >= 3 ? 'resyncing' : 'searching';
+            effectiveMissedStreak >= 3 ? 'resyncing' : 'searching';
         }
       },
       (error: string) => {
@@ -392,6 +504,7 @@ export function App() {
       if (nextPlaying && hoveredTokenIndexRef.current !== null) {
         const startTokenIdx = hoveredTokenIndexRef.current;
         lastManualJumpTimeRef.current = performance.now();
+        resetVoiceJumpLocks();
         tokenIndexRef.current = startTokenIdx;
         hasSpokenStartedRef.current = false;
         setCurrentSpokenTokenIndex(startTokenIdx);
@@ -400,11 +513,11 @@ export function App() {
       }
       return nextPlaying;
     });
-  }, []);
+  }, [resetVoiceJumpLocks]);
 
   const handleReset = useCallback(() => {
     lastManualJumpTimeRef.current = performance.now();
-    missedMatchStreakRef.current = 0;
+    resetVoiceJumpLocks();
     globalAudioState.matchStatus = 'idle';
     setIsPlaying(true);
     hasSpokenStartedRef.current = false;
@@ -427,7 +540,7 @@ export function App() {
 
   const handleStartPrompter = useCallback(() => {
     lastManualJumpTimeRef.current = performance.now();
-    missedMatchStreakRef.current = 0;
+    resetVoiceJumpLocks();
     globalAudioState.matchStatus = 'idle';
     setMode('prompt');
     setIsPlaying(true);
@@ -453,7 +566,7 @@ export function App() {
   // 마우스로 특정 문장을 클릭하거나 휠로 위치를 지정했을 때 호출 (클릭한 문장을 읽는 위치에 올리고 강사가 말할 때까지 대기)
   const handleSelectTokenIndex = useCallback((index: number, startPlaying: boolean = false) => {
     lastManualJumpTimeRef.current = performance.now();
-    missedMatchStreakRef.current = 0;
+    resetVoiceJumpLocks();
     globalAudioState.matchStatus = 'idle';
     tokenIndexRef.current = index;
     hasSpokenStartedRef.current = false;
@@ -463,11 +576,12 @@ export function App() {
     if (startPlaying) {
       setIsPlaying(true);
     }
-  }, []);
+  }, [resetVoiceJumpLocks]);
 
   // 스크롤이 진행됨에 따라 현재 가이드라인에 위치한 문장의 첫 토큰 인덱스를 동기화
   const handleSyncGuideTokenIndex = useCallback((index: number, isManualSeek: boolean = false) => {
     if (isManualSeek) {
+      resetVoiceJumpLocks();
       tokenIndexRef.current = index;
       hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(index);
@@ -477,7 +591,7 @@ export function App() {
       // 수동 자동 스크롤 모드 중에는 ref만 조용히 동기화해 불필요한 App/PrompterScreen 리렌더링 차단
       tokenIndexRef.current = index;
     }
-  }, []);
+  }, [resetVoiceJumpLocks]);
 
   const handleHoverTokenIndex = useCallback((index: number | null) => {
     hoveredTokenIndexRef.current = index;

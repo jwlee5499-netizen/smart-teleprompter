@@ -288,9 +288,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       }
 
       // [핵심 3: 현재 줄 내부를 읽고 있는 동안]
-      // 상한선(safeCeilingY)을 실제 다음 읽을 줄/문장(hardBoundaryY)으로 설정하여:
-      // 1) 아직 읽지 않은 다음 문장은 절대 가이드라인 위로 넘어가지 않으면서도
-      // 2) 줄 중간마다 어절 단위로 급제동·재가속하던 톱니바퀴 버벅임을 완전히 제거합니다!
+      // 1) 아래에 빈 줄·챕터 제목·인써트/자막 블록(2~4줄 높이)이 있더라도, 현재 문장을 읽는 도중에는
+      //    진행 폭(intraRowSpan)을 현재 줄 높이(lineHeightPx * 0.78) 이내로 제한하여 읽고 있는 문장이
+      //    가이드라인 밖으로 먼저 올라가 버리는 현상을 원천 차단합니다!
+      // 2) 순항 상한선(safeCeilingY) 역시 현재 확정 위치에서 최대 0.24줄 앞까지만 열어 두어,
+      //    음성 패킷 사이 0.3~0.5초 구간은 끊김 없이 부드럽게 이어지면서도 다음 문장으로 혼자 흘러내려가지 않습니다!
       const hardBoundaryY = isLastRowOfSentence
         ? hasNextSentence
           ? nextSentenceY
@@ -299,10 +301,12 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
         ? nextRowY
         : currentRowY;
 
-      const availableSpan = Math.max(0, hardBoundaryY - currentRowY);
-      const progressFraction = Math.min(0.92, (wordOrderInRow + 0.65) / Math.max(1, tokensInRow));
-      const confirmedY = currentRowY + progressFraction * availableSpan * 0.88;
-      const safeCeilingY = hardBoundaryY;
+      const rawBoundarySpan = Math.max(0, hardBoundaryY - currentRowY);
+      const intraRowSpan = Math.min(rawBoundarySpan, lineHeightPx * 0.78);
+      const progressFraction = Math.min(0.90, (wordOrderInRow + 0.55) / Math.max(1, tokensInRow));
+      const confirmedY = currentRowY + progressFraction * intraRowSpan;
+      const cruiseLeadPx = Math.min(intraRowSpan * 0.30, lineHeightPx * 0.24);
+      const safeCeilingY = Math.min(hardBoundaryY, confirmedY + cruiseLeadPx);
 
       return { confirmedY, safeCeilingY };
     },
@@ -596,19 +600,24 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                 now - lastActiveVoiceTimeRef.current,
                 now - globalAudioState.lastVoiceTime
               );
+              const timeSinceLastMatch =
+                lastMatchTimeRef.current > 0
+                  ? now - lastMatchTimeRef.current
+                  : now - lastActiveVoiceTimeRef.current;
               const isSpeakerActivelyReading =
-                timeSinceVoice < 2400 || globalAudioState.volume > 4;
+                timeSinceLastMatch < 1800 &&
+                (timeSinceVoice < 1800 || globalAudioState.volume > 4);
 
               const gapToConfirmed = confirmedTargetYRef.current - scrollYRef.current;
               const headroomToCeiling = Math.max(0, maxSafeCeilingYRef.current - scrollYRef.current);
 
-              // 적응형 추격 속도: 평소에는 안정적인 낭독 속도를 유지하되, 삽입글 건너뛰기나 광역 재동기화로
-              // 화자보다 1.2줄 이상 뒤처졌을 때는 최대 4.5줄/초까지 자연스럽게 가속해 빠르게 제자리를 회복합니다.
-              const isCatchingUp = gapToConfirmed > lh * 1.2;
-              const maxDecel = isCatchingUp ? lh * 2.2 : lh * 1.15;
+              // 안정형 추격 속도: 삽입글 건너뛰기나 문단 재동기화로 1.25줄 이상 간격이 벌어졌을 때도
+              // 화면이 갑자기 휙 내려가지 않도록 최대 2.1줄/초 이내로 차분하고 부드럽게 이동합니다.
+              const isCatchingUp = gapToConfirmed > lh * 1.25;
+              const maxDecel = isCatchingUp ? lh * 1.45 : lh * 1.1;
               const maxSafeVelocity = isCatchingUp
-                ? Math.min(lh * 4.5, lh * 1.15 + gapToConfirmed * 1.6)
-                : lh * 1.15;
+                ? Math.min(lh * 2.1, lh * 1.0 + gapToConfirmed * 0.85)
+                : lh * 1.1;
 
               let desiredVelocity = 0;
 
@@ -616,13 +625,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                 const brakingLimitVelocity = Math.sqrt(2 * maxDecel * headroomToCeiling);
 
                 if (gapToConfirmed > 0.5) {
-                  // 확정된 위치보다 뒤처진 경우: 평균 발화 속도에 비례 추종력을 더해 끊김 없이 연속 추격
-                  const gain = isCatchingUp ? 2.1 : 1.5;
-                  const followSpeed = predictedSpeedRef.current * 0.85 + gapToConfirmed * gain;
+                  // 확정된 위치보다 뒤처진 경우: 평균 발화 속도에 완만한 비례 추종력을 더해 끊김 없이 연속 추격
+                  const gain = isCatchingUp ? 1.45 : 1.35;
+                  const followSpeed = predictedSpeedRef.current * 0.82 + gapToConfirmed * gain;
                   desiredVelocity = Math.min(maxSafeVelocity, followSpeed, brakingLimitVelocity);
                 } else if (isSpeakerActivelyReading) {
                   // 다음 음성 패킷이 오기 전 0.3~0.5초 구간에서도 멈칫거리지 않고 발화 속도로 부드럽게 순항
-                  const gentleCruise = predictedSpeedRef.current * 0.62;
+                  const gentleCruise = predictedSpeedRef.current * 0.58;
                   desiredVelocity = Math.min(maxSafeVelocity, gentleCruise, brakingLimitVelocity);
                 } else {
                   desiredVelocity = 0;
