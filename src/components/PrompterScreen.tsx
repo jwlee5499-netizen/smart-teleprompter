@@ -608,12 +608,32 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                 lastMatchTimeRef.current > 0
                   ? now - lastMatchTimeRef.current
                   : now - lastActiveVoiceTimeRef.current;
+              const timeSinceTranscript =
+                globalAudioState.lastTranscriptTime > 0
+                  ? now - globalAudioState.lastTranscriptTime
+                  : Infinity;
               const isSpeakerActivelyReading =
                 timeSinceLastMatch < 1800 &&
                 (timeSinceVoice < 1800 || globalAudioState.volume > 4);
 
               const gapToConfirmed = confirmedTargetYRef.current - scrollYRef.current;
-              const headroomToCeiling = Math.max(0, maxSafeCeilingYRef.current - scrollYRef.current);
+
+              // [발화 중 문맥 순항 (Active Paraphrase Continuity Glide)]:
+              // 발표자가 대본과 다르게 의역/애드리브하거나 외래어를 다르게 발음해 1.1초 이상 직접 매칭이 없더라도,
+              // 실제 음성인식 발화 텍스트가 계속 들어오고 있다면(1.5초 이내) 화면이 멈춰 버리지 않도록
+              // 차분한 읽기 속도(0.25~0.44줄/초)로 최대 1.85줄까지 부드럽게 따라 올라갑니다.
+              // (말을 멈추거나 주변 잡음만 있을 때는 lastTranscriptTime이 갱신되지 않아 즉시 정지!)
+              const isLiveParaphrasing =
+                timeSinceTranscript < 1500 &&
+                timeSinceLastMatch >= 1100 &&
+                gapToConfirmed <= 0.5;
+              const effectiveCeilingY = isLiveParaphrasing
+                ? Math.min(
+                    maxScrollY,
+                    Math.max(maxSafeCeilingYRef.current, confirmedTargetYRef.current + lh * 1.85)
+                  )
+                : maxSafeCeilingYRef.current;
+              const headroomToCeiling = Math.max(0, effectiveCeilingY - scrollYRef.current);
 
               // 안정형 추격 속도: 삽입글 건너뛰기나 문단 재동기화로 1.25줄 이상 간격이 벌어졌을 때도
               // 화면이 갑자기 휙 내려가지 않도록 최대 2.1줄/초 이내로 차분하고 부드럽게 이동합니다.
@@ -633,6 +653,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                   const gain = isCatchingUp ? 1.45 : 1.35;
                   const followSpeed = predictedSpeedRef.current * 0.82 + gapToConfirmed * gain;
                   desiredVelocity = Math.min(maxSafeVelocity, followSpeed, brakingLimitVelocity);
+                } else if (isLiveParaphrasing) {
+                  // 의역/외래어 발화 중에도 멈추지 않고 차분한 낭독 속도로 연속 순항
+                  const paraphraseCruise = Math.min(
+                    lh * 0.44,
+                    Math.max(lh * 0.25, predictedSpeedRef.current * 0.56)
+                  );
+                  desiredVelocity = Math.min(maxSafeVelocity, paraphraseCruise, brakingLimitVelocity);
                 } else if (isSpeakerActivelyReading) {
                   // 다음 음성 패킷이 오기 전 0.3~0.5초 구간에서도 멈칫거리지 않고 발화 속도로 부드럽게 순항
                   const gentleCruise = predictedSpeedRef.current * 0.58;
@@ -654,7 +681,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
               if (velocityRef.current > 0.04 && headroomToCeiling > 0.25) {
                 const nextY = Math.min(
-                  maxSafeCeilingYRef.current,
+                  effectiveCeilingY,
                   scrollYRef.current + velocityRef.current * dt
                 );
                 scrollYRef.current = Math.max(0, Math.min(maxScrollY, nextY));
@@ -692,13 +719,19 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             }
           }
 
-          if (!voiceTrackingRef.current) {
+          if (
+            !voiceTrackingRef.current ||
+            (hasSpokenStartedRef.current &&
+              scrollYRef.current > confirmedTargetYRef.current + lh * 0.65)
+          ) {
             const guideHit = findTokenAtGuideLineRef.current();
             if (guideHit && guideHit.sentenceIndex !== lastSyncedSentenceRef.current) {
               lastSyncedSentenceRef.current = guideHit.sentenceIndex;
-              currentTokenIdxRef.current = guideHit.tokenIndex;
-              if (onSyncGuideTokenIndexRef.current) {
-                onSyncGuideTokenIndexRef.current(guideHit.tokenIndex);
+              if (!voiceTrackingRef.current || guideHit.tokenIndex > currentTokenIdxRef.current) {
+                currentTokenIdxRef.current = guideHit.tokenIndex;
+                if (onSyncGuideTokenIndexRef.current) {
+                  onSyncGuideTokenIndexRef.current(guideHit.tokenIndex);
+                }
               }
             }
           }

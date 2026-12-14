@@ -266,14 +266,244 @@ const ENGLISH_PHONETIC_MAP: Record<string, string[]> = {
   gdp: ['지디피'],
   b2b: ['비투비'],
   b2c: ['비투씨'],
-  youtube: ['유튜브'],
+  dx: ['디엑스'],
+  uxui: ['유엑스유아이'],
+  youtube: ['유튜브', '유투브'],
+  instagram: ['인스타그램', '인스타'],
   google: ['구글'],
-  data: ['데이터'],
+  kakao: ['카카오'],
+  naver: ['네이버'],
+  zoom: ['줌'],
+  slack: ['슬랙'],
+  notion: ['노션'],
+  excel: ['엑셀'],
+  powerpoint: ['파워포인트'],
+  windows: ['윈도우', '윈도'],
+  apple: ['애플'],
+  iphone: ['아이폰'],
+  android: ['안드로이드'],
+  samsung: ['삼성'],
+  nvidia: ['엔비디아'],
+  openai: ['오픈에이아이'],
+  gemini: ['제미나이', '제미니'],
+  claude: ['클로드'],
+  copilot: ['코파일럿'],
+  data: ['데이터', '데이타'],
+  digital: ['디지털'],
+  platform: ['플랫폼', '플렛폼'],
+  content: ['콘텐츠', '컨텐츠'],
+  contents: ['콘텐츠', '컨텐츠'],
+  marketing: ['마케팅'],
+  global: ['글로벌'],
+  local: ['로컬'],
+  social: ['소셜', '소샬'],
+  system: ['시스템'],
+  service: ['서비스'],
+  business: ['비즈니스', '비지니스'],
+  project: ['프로젝트'],
+  solution: ['솔루션'],
+  network: ['네트워크'],
+  startup: ['스타트업'],
+  feedback: ['피드백'],
+  partner: ['파트너'],
+  brand: ['브랜드'],
+  trend: ['트렌드'],
+  channel: ['채널'],
+  studio: ['스튜디오'],
+  camera: ['카메라'],
+  video: ['비디오'],
+  media: ['미디어'],
+  design: ['디자인'],
+  cloud: ['클라우드'],
+  server: ['서버'],
+  mobile: ['모바일'],
+  online: ['온라인'],
+  offline: ['오프라인'],
+  update: ['업데이트'],
+  process: ['프로세스'],
+  leader: ['리더'],
+  manager: ['매니저'],
+  team: ['팀'],
+  issue: ['이슈'],
+  point: ['포인트'],
+  focus: ['포커스'],
+  check: ['체크'],
+  test: ['테스트'],
+  event: ['이벤트'],
+  review: ['리뷰'],
+  interview: ['인터뷰'],
+  seminar: ['세미나'],
+  workshop: ['워크숍', '워크샵'],
+  conference: ['컨퍼런스', '콘퍼런스'],
+  insight: ['인사이트'],
+  impact: ['임팩트'],
+  vision: ['비전', '비젼'],
+  mission: ['미션'],
+  value: ['밸류', '벨류'],
+  growth: ['그로스'],
+  scale: ['스케일'],
+  model: ['모델'],
+  tech: ['테크'],
+  software: ['소프트웨어'],
+  hardware: ['하드웨어'],
+  algorithm: ['알고리즘'],
+  automation: ['오토메이션', '자동화'],
+  security: ['시큐리티', '보안'],
+  analytics: ['애널리틱스', '어낼리틱스'],
+  transformation: ['트랜스포메이션', '전환'],
+  communication: ['커뮤니케이션', '소통'],
+  presentation: ['프레젠테이션', '프리젠테이션'],
+  portfolio: ['포트폴리오'],
+  infrastructure: ['인프라스트럭처', '인프라'],
+  infra: ['인프라'],
+  interface: ['인터페이스'],
+  experience: ['익스피리언스', '경험'],
+  performance: ['퍼포먼스'],
+  innovation: ['이노베이션', '혁신'],
+  collaboration: ['콜라보레이션', '콜라보', '컬래버레이션'],
+  schedule: ['스케줄', '스케쥴'],
+  budget: ['버짓'],
+  target: ['타겟', '타깃'],
+  report: ['리포트', '레포트'],
+  message: ['메시지', '메세지'],
+  robot: ['로봇', '로보트'],
+  cafe: ['카페', '까페'],
+  menu: ['메뉴'],
+  energy: ['에너지'],
+  center: ['센터', '센타'],
+  member: ['멤버', '맴버'],
+  coffee: ['커피'],
+  guide: ['가이드'],
+  concept: ['컨셉', '콘셉트'],
+  detail: ['디테일'],
+  story: ['스토리'],
+  style: ['스타일'],
+  level: ['레벨'],
+  basic: ['베이직', '베이식'],
+  classic: ['클래식'],
+  special: ['스페셜', '스폐셜'],
+  original: ['오리지널', '오리지날'],
+  standard: ['스탠다드', '스탠더드'],
+  premium: ['프리미엄'],
+  culture: ['컬처', '컬쳐'],
+  future: ['퓨처', '퓨쳐'],
+  nature: ['네이처'],
+  lecture: ['렉처'],
+  feature: ['피처'],
+  venture: ['벤처', '벤쳐'],
+  prompter: ['프롬프터', '프롬프트'],
   smart: ['스마트'],
   pro: ['프로'],
   ok: ['오케이'],
   vs: ['대', '브이에스'],
 };
+
+/**
+ * 한국어 외래어 이표기/줄임말/발음 변형 통합 정규화:
+ * "콘텐츠" <-> "컨텐츠", "워크숍" <-> "워크샵", "메시지" <-> "메세지",
+ * "비즈니스" <-> "비지니스", "유튜브" <-> "유투브", "비전" <-> "비젼",
+ * "스페셜" <-> "스폐셜", "타겟" <-> "타깃", "카페" <-> "까페", "로봇" <-> "로보트" 등을 동일하게 인식합니다.
+ */
+const LOANWORD_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/콘(?=텐츠|셉|퍼런스|택)/g, '컨'],
+  [/콜(?=라보|래버)/g, '컬'],
+  [/래버/g, '라보'],
+  [/메세지/g, '메시지'],
+  [/비지니스/g, '비즈니스'],
+  [/워크샵/g, '워크숍'],
+  [/유투브/g, '유튜브'],
+  [/스폐셜/g, '스페셜'],
+  [/타깃/g, '타겟'],
+  [/레포트/g, '리포트'],
+  [/오리지날/g, '오리지널'],
+  [/스탠더드/g, '스탠다드'],
+  [/센타/g, '센터'],
+  [/까페/g, '카페'],
+  [/로보트/g, '로봇'],
+  [/프리젠테이션/g, '프레젠테이션'],
+  [/플렛폼/g, '플랫폼'],
+  [/컨셉트/g, '컨셉'],
+  [/데이타/g, '데이터'],
+  [/맴버/g, '멤버'],
+  [/벨류/g, '밸류'],
+  [/프롬프트/g, '프롬프터'],
+  [/비젼/g, '비전'],
+  [/스케쥴/g, '스케줄'],
+  [/컬쳐/g, '컬처'],
+  [/퓨쳐/g, '퓨처'],
+  [/벤쳐/g, '벤처'],
+  [/소샬/g, '소셜'],
+  [/윈도(?=우|$)/g, '윈도우'],
+];
+
+const KOREAN_LOANWORD_EQUIV_GROUPS: string[][] = [
+  ['인프라스트럭처', '인프라'],
+  ['콜라보레이션', '컬래버레이션', '콜라보'],
+  ['인스타그램', '인스타'],
+  ['트랜스포메이션', '트랜스폼', '디엑스', 'dx'],
+  ['커뮤니케이션', '커뮤니케', '소통'],
+  ['프레젠테이션', '프리젠테이션', '피티', 'pt'],
+  ['익스피리언스', '경험'],
+  ['오토메이션', '자동화'],
+  ['시큐리티', '보안'],
+  ['이노베이션', '혁신'],
+  ['파워포인트', '피피티', 'ppt'],
+  ['인공지능', '에이아이', 'ai'],
+  ['유튜브', '유투브'],
+  ['챗지피티', '지피티', 'gpt'],
+];
+
+const LOANWORD_GROUP_ID_MAP = new Map<string, number>();
+KOREAN_LOANWORD_EQUIV_GROUPS.forEach((group, groupIdx) => {
+  group.forEach((term) => {
+    LOANWORD_GROUP_ID_MAP.set(normalizeLoanwordPhonetic(term), groupIdx);
+  });
+});
+
+export function normalizeLoanwordPhonetic(str: string): string {
+  if (!str) return '';
+  let s = str.toLowerCase();
+  for (let i = 0; i < LOANWORD_REPLACEMENTS.length; i++) {
+    const [re, rep] = LOANWORD_REPLACEMENTS[i];
+    s = s.replace(re, rep);
+  }
+  return normalizeKoreanPhonetic(s);
+}
+
+function stripTrailingKoreanParticle(word: string): string {
+  if (word.length <= 2) return word;
+  const last2 = word.slice(-2);
+  if (word.length >= 4 && ['에서', '으로', '에게', '한테', '부터', '까지', '처럼', '보다', '하고', '에는', '에도', '와는', '과는'].includes(last2)) {
+    return word.slice(0, -2);
+  }
+  const last1 = word[word.length - 1];
+  if ('은는이가을를에도로와과의만'.includes(last1)) {
+    return word.slice(0, -1);
+  }
+  return word;
+}
+
+export function isLoanwordEquivalent(scriptWord: string, spokenWord: string): boolean {
+  if (!scriptWord || !spokenWord) return false;
+  const a = normalizeLoanwordPhonetic(stripTrailingKoreanParticle(scriptWord));
+  const b = normalizeLoanwordPhonetic(stripTrailingKoreanParticle(spokenWord));
+  if (!a || !b) return false;
+  if (a === b) return true;
+
+  // 동의/줄임 외래어 그룹 매칭 (예: "트랜스포메이션을" <-> "디엑스로", "인프라스트럭처" <-> "인프라")
+  const gA = LOANWORD_GROUP_ID_MAP.get(a);
+  const gB = LOANWORD_GROUP_ID_MAP.get(b);
+  if (gA !== undefined && gA === gB) return true;
+
+  // 3음절 이상 긴 외래어 줄임말 접두 매칭 (예: "인프라스트럭처" <-> "인프라", "커뮤니케이션" <-> "커뮤니케")
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  if (minLen >= 3 && maxLen >= 5 && (a.startsWith(b) || b.startsWith(a))) {
+    return true;
+  }
+
+  return false;
+}
 
 /**
  * 한국어 발음 유사 정규화 (에/애, 얘/예, ㅚ/ㅙ/ㅞ -> 웨 등 STT가 자주 혼동하는 모음 통합)
@@ -341,8 +571,8 @@ export function buildPhoneticVariants(rawWord: string, cleaned: string): string[
     }
   }
 
-  // 3) 영문 약어/알파벳 + 선택적 한글/숫자 (대소문자 무관: "mc훈" -> "엠씨훈", "AI가" -> "에이아이가", "a팀" -> "에이팀", "k팝" -> "케이팝")
-  const engLeadMatch = cleaned.match(/^([a-z]{1,8})([가-힣0-9]*)$/);
+  // 3) 영문 단어/약어 + 선택적 한글/숫자 (대소문자 무관: "mc훈" -> "엠씨훈", "platform을" -> "플랫폼을", "a팀" -> "에이팀")
+  const engLeadMatch = cleaned.match(/^([a-z]{1,16})([가-힣0-9]*)$/);
   if (engLeadMatch) {
     const eng = engLeadMatch[1];
     const koSuffix = engLeadMatch[2] || '';
@@ -2031,11 +2261,13 @@ export function tokenizeScript(
 }
 
 /**
- * 한국어 단일 음절 및 고빈도 조사/단어 (단일 단어로는 원거리 점프를 방지할 불용어 목록)
+ * 한국어 단일 음절 및 고빈도 조사/단어/구어체 추임새 (문맥 앵커 추출 및 단독 원거리 점프 방지용)
  */
 const KOREAN_STOPWORDS = new Set([
   '네', '예', '그', '이', '저', '수', '것', '등', '및', '또', '더', '잘', '못', '안', '다', '참', '좀',
-  '를', '을', '에', '와', '과', '도', '로', '으로', '하고', '에서', '에게', '한테'
+  '를', '을', '에', '와', '과', '도', '로', '으로', '하고', '에서', '에게', '한테',
+  '어', '음', '아', '자', '뭐', '막', '이제', '사실', '약간', '그냥', '진짜', '되게', '정말', '일단',
+  '그래서', '그런데', '근데', '그리고', '하지만', '그러면', '그럼', '저기'
 ]);
 
 export function isSkippableToken(token: WordToken | undefined): boolean {
@@ -2044,23 +2276,36 @@ export function isSkippableToken(token: WordToken | undefined): boolean {
 
 function isTokenMatch(token: WordToken | undefined, spokenWord: string): boolean {
   if (!token || !spokenWord) return false;
-  if (token.cleanWord && (token.cleanWord === spokenWord || isKoreanWordSimilar(token.cleanWord, spokenWord))) {
+  if (
+    token.cleanWord &&
+    (token.cleanWord === spokenWord ||
+      isKoreanWordSimilar(token.cleanWord, spokenWord) ||
+      isLoanwordEquivalent(token.cleanWord, spokenWord))
+  ) {
     return true;
   }
   if (token.phoneticWords) {
     for (let i = 0; i < token.phoneticWords.length; i++) {
       const pv = token.phoneticWords[i];
-      if (pv === spokenWord || isKoreanWordSimilar(pv, spokenWord)) {
+      if (pv === spokenWord || isKoreanWordSimilar(pv, spokenWord) || isLoanwordEquivalent(pv, spokenWord)) {
         return true;
       }
     }
   }
   if (token.altCleanWord) {
-    if (token.altCleanWord === spokenWord || isKoreanWordSimilar(token.altCleanWord, spokenWord)) {
+    if (
+      token.altCleanWord === spokenWord ||
+      isKoreanWordSimilar(token.altCleanWord, spokenWord) ||
+      isLoanwordEquivalent(token.altCleanWord, spokenWord)
+    ) {
       return true;
     }
     // 영어 병기 또는 복합어 (예: "anne carson" 안에 "carson" 또는 "anne"이 포함된 경우)
-    if (token.altCleanWord.split(/\s+/).some((w) => w === spokenWord || isKoreanWordSimilar(w, spokenWord))) {
+    if (
+      token.altCleanWord
+        .split(/\s+/)
+        .some((w) => w === spokenWord || isKoreanWordSimilar(w, spokenWord) || isLoanwordEquivalent(w, spokenWord))
+    ) {
       return true;
     }
   }
@@ -2597,7 +2842,7 @@ export function findMatchingTokenIndex(
     }
   }
 
-  // 1-F) Zone 1 근거리 유연 발음 매칭 (현재 문장 안에서 1음절 오인식·된소리·비슷한 발음도 멈추지 않고 전진)
+  // 1-F) Zone 1 근거리 유연 발음 매칭 (현재 문장 안에서 1음절 오인식·된소리·외래어·비슷한 발음도 멈추지 않고 전진)
   for (let s = latestTwoSpoken.length - 1; s >= 0; s--) {
     const spWord = latestTwoSpoken[s];
     if (spWord.length < 2 || KOREAN_STOPWORDS.has(spWord)) continue;
@@ -2610,6 +2855,32 @@ export function findMatchingTokenIndex(
       if (isSoftTokenMatch(tokens[i], spWord)) {
         return i;
       }
+    }
+  }
+
+  // 1-G) Zone 1 비연속 문맥 앵커 매칭 (발표자가 중간에 추임새·의역·외래어 변형을 넣어 어절이 떨어져 있어도
+  //      현재 문장 내 핵심 내용어 2개 이상이 순서대로 문맥 일치하면 자연스럽게 해당 위치까지 전진!)
+  const recentContentForZone1 = spokenWords
+    .slice(-8)
+    .filter((w) => w.length >= 2 && !KOREAN_STOPWORDS.has(w));
+  if (recentContentForZone1.length >= 2) {
+    let matchedCount = 0;
+    let searchCursor = startIdx;
+    let lastMatchedTok = -1;
+    for (let s = 0; s < recentContentForZone1.length; s++) {
+      const w = recentContentForZone1[s];
+      for (let i = searchCursor; i <= zone1End; i++) {
+        if (isSkippableToken(tokens[i])) continue;
+        if (isSoftTokenMatch(tokens[i], w)) {
+          matchedCount++;
+          lastMatchedTok = i;
+          searchCursor = i + 1;
+          break;
+        }
+      }
+    }
+    if (matchedCount >= 2 && lastMatchedTok > startIdx) {
+      return lastMatchedTok;
     }
   }
 
@@ -2781,6 +3052,46 @@ export function findMatchingTokenIndex(
           if (isStrictTokenMatch(tokens[nextSentenceFirstSpoken], joinedLastTwo)) {
             return nextSentenceFirstSpoken;
           }
+        }
+      }
+    }
+
+    // 2-E) 다음 문장 비연속 문맥 앵커 매칭 (발표자가 의역/추임새/외래어 변형으로 직전 문장을 똑같이 안 읽고
+    //      바로 다음 문장으로 넘어왔을 때, 다음 문장 앞부분에서 서로 다른 핵심 내용어 2개 이상이 순서대로
+    //      문맥 일치하면(그중 최소 1개는 현재 문장 미등장) 멈추지 않고 다음 문장으로 자연스럽게 전환!)
+    if (remainingSpokenInCurrent <= 2 || missedStreak >= 1) {
+      const recentContentForZone2 = spokenWords
+        .slice(-8)
+        .filter((w) => w.length >= 2 && !KOREAN_STOPWORDS.has(w));
+      if (recentContentForZone2.length >= 2) {
+        const contextLimit =
+          remainingSpokenInCurrent === 0
+            ? nextSentenceEnd
+            : totalSpokenInNext >= 5
+            ? Math.min(nextSentenceHeadEnd6, Math.max(nextSentenceStart, lastSpokenInNextSentence - 1))
+            : nextSentenceHeadEnd6;
+
+        let matchedCount = 0;
+        let freshAnchorCount = 0;
+        let searchCursor = nextSentenceStart;
+        let lastMatchedTok = -1;
+        for (let s = 0; s < recentContentForZone2.length; s++) {
+          const w = recentContentForZone2[s];
+          for (let i = searchCursor; i <= contextLimit; i++) {
+            if (isSkippableToken(tokens[i])) continue;
+            if (isTokenMatch(tokens[i], w)) {
+              matchedCount++;
+              if (!isWordInCurrentAlreadyRead(w)) {
+                freshAnchorCount++;
+              }
+              lastMatchedTok = i;
+              searchCursor = i + 1;
+              break;
+            }
+          }
+        }
+        if (matchedCount >= 2 && freshAnchorCount >= 1 && lastMatchedTok !== -1) {
+          return lastMatchedTok;
         }
       }
     }
