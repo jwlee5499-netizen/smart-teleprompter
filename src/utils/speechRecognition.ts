@@ -2568,6 +2568,7 @@ function findSpacelessSyllableMatch(
   // 대본 구간 [rangeStart..rangeEnd]의 비스킵 토큰을 공백 없는 정규화 음절 스트림으로 직렬화
   let scriptStream = '';
   const charToTokenIdx: number[] = [];
+  const isTokenStart: boolean[] = [];
 
   for (let i = rangeStart; i <= rangeEnd; i++) {
     const tok = tokens[i];
@@ -2582,6 +2583,7 @@ function findSpacelessSyllableMatch(
     for (let c = 0; c < norm.length; c++) {
       scriptStream += norm[c];
       charToTokenIdx.push(i);
+      isTokenStart.push(c === 0);
     }
   }
 
@@ -2601,6 +2603,8 @@ function findSpacelessSyllableMatch(
   };
 
   // 1) 최신 발화 끝부분 기준 가장 긴 정확 음절 일치 우선 탐색
+  // ★ 핵심: 반드시 토큰의 첫 음절 경계(isTokenStart[pos] === true)에서 시작하는 일치만 인정!
+  //   (예: "정문으[로 인사드리고]"가 5어절 뒤 "빵무늬[로 인사드리고]"의 중간 '로'부터 걸쳐 오점프하는 버그 원천 차단!)
   const maxProbeLen = Math.min(spokenJoined.length, 18);
   for (let len = maxProbeLen; len >= minChars; len--) {
     const probe = spokenJoined.slice(spokenJoined.length - len);
@@ -2609,14 +2613,14 @@ function findSpacelessSyllableMatch(
       const pos = scriptStream.indexOf(probe, searchFrom);
       if (pos === -1) break;
       const endCharPos = pos + len - 1;
-      if (countDistinctTokens(pos, endCharPos) >= minTokens) {
+      if (isTokenStart[pos] && countDistinctTokens(pos, endCharPos) >= minTokens) {
         return charToTokenIdx[endCharPos];
       }
       searchFrom = pos + 1;
     }
   }
 
-  // 2) 끝부분 1~2음절에 조사/어미 차이가 있을 수 있으므로 1~2음절 앞 슬라이딩 프로브도 확인
+  // 2) 끝부분 1~2음절에 조사/어미 차이가 있을 수 있으므로 1~2음절 앞 슬라이딩 프로브도 확인 (토큰 시작 경계 필수!)
   if (spokenJoined.length >= minChars + 2) {
     for (let shift = 1; shift <= 2; shift++) {
       const probeLen = Math.min(spokenJoined.length - shift, 14);
@@ -2627,7 +2631,7 @@ function findSpacelessSyllableMatch(
         const pos = scriptStream.indexOf(probe, searchFrom);
         if (pos === -1) break;
         const endCharPos = pos + probeLen - 1;
-        if (countDistinctTokens(pos, endCharPos) >= minTokens) {
+        if (isTokenStart[pos] && countDistinctTokens(pos, endCharPos) >= minTokens) {
           return charToTokenIdx[endCharPos];
         }
         searchFrom = pos + 1;
@@ -2644,15 +2648,17 @@ function findSpacelessSyllableMatch(
     while (searchFrom < scriptStream.length) {
       const hPos = scriptStream.indexOf(headAnchor, searchFrom);
       if (hPos === -1) break;
-      const expectedSpan = tail.length - 4;
-      const windowStart = hPos + Math.max(4, expectedSpan - 2);
-      const windowEnd = Math.min(scriptStream.length, hPos + expectedSpan + 6);
-      const sub = scriptStream.slice(windowStart, windowEnd);
-      const tRel = sub.indexOf(tailAnchor);
-      if (tRel !== -1) {
-        const endCharPos = Math.min(windowStart + tRel + 3, charToTokenIdx.length - 1);
-        if (countDistinctTokens(hPos, endCharPos) >= minTokens) {
-          return charToTokenIdx[endCharPos];
+      if (isTokenStart[hPos]) {
+        const expectedSpan = tail.length - 4;
+        const windowStart = hPos + Math.max(4, expectedSpan - 2);
+        const windowEnd = Math.min(scriptStream.length, hPos + expectedSpan + 6);
+        const sub = scriptStream.slice(windowStart, windowEnd);
+        const tRel = sub.indexOf(tailAnchor);
+        if (tRel !== -1) {
+          const endCharPos = Math.min(windowStart + tRel + 3, charToTokenIdx.length - 1);
+          if (countDistinctTokens(hPos, endCharPos) >= minTokens) {
+            return charToTokenIdx[endCharPos];
+          }
         }
       }
       searchFrom = hPos + 1;
@@ -3167,21 +3173,37 @@ export function findMatchingTokenIndex(
       }
 
       // 2-D) 현재 문장 마지막 어절까지 완전히 읽은 상태(remainingSpokenInCurrent === 0)에서만
-      //      다음 문장의 첫 번째 발화 어절 엄격 단일 일치 (또는 2어절 결합 '엠씨 훈' -> 'mc훈') 허용
+      //      다음 문장의 첫 번째 발화 어절 엄격 단일 일치 (또는 2어절 결합 '엠씨 훈' -> 'mc훈', 1글자 후속어 '소설 쓸' 포함) 허용
       const nextSentenceFirstSpoken = getNextSpokenIndex(tokens, nextSentenceStart);
-      if (
-        remainingSpokenInCurrent === 0 &&
-        nextSentenceFirstSpoken <= nextSentenceEnd &&
-        newestSpokenWord.length >= 2 &&
-        !KOREAN_STOPWORDS.has(newestSpokenWord) &&
-        !isWordInCurrentAlreadyRead(newestSpokenWord)
-      ) {
-        if (isStrictTokenMatch(tokens[nextSentenceFirstSpoken], newestSpokenWord)) {
+      if (remainingSpokenInCurrent === 0 && nextSentenceFirstSpoken <= nextSentenceEnd) {
+        const leadCandidate =
+          newestSpokenWord.length >= 2
+            ? newestSpokenWord
+            : spokenWords.length >= 2 && spokenWords[spokenWords.length - 2].length >= 2
+            ? spokenWords[spokenWords.length - 2]
+            : '';
+        if (
+          leadCandidate &&
+          !KOREAN_STOPWORDS.has(leadCandidate) &&
+          !isWordInCurrentAlreadyRead(leadCandidate) &&
+          isStrictTokenMatch(tokens[nextSentenceFirstSpoken], leadCandidate)
+        ) {
+          // "소설 쓸" 처럼 1글자 두 번째 어절까지 이미 말한 경우 두 번째 토큰까지 부드럽게 전진
+          if (newestSpokenWord.length === 1) {
+            const secondTok = getNextSpokenIndex(tokens, nextSentenceFirstSpoken + 1);
+            if (secondTok <= nextSentenceEnd && tokens[secondTok].cleanWord === newestSpokenWord) {
+              return secondTok;
+            }
+          }
           return nextSentenceFirstSpoken;
         }
-        if (spokenWords.length >= 2) {
+        if (
+          spokenWords.length >= 2 &&
+          newestSpokenWord.length >= 1 &&
+          !isWordInCurrentAlreadyRead(newestSpokenWord)
+        ) {
           const joinedLastTwo = spokenWords[spokenWords.length - 2] + newestSpokenWord;
-          if (isStrictTokenMatch(tokens[nextSentenceFirstSpoken], joinedLastTwo)) {
+          if (joinedLastTwo.length >= 2 && isStrictTokenMatch(tokens[nextSentenceFirstSpoken], joinedLastTwo)) {
             return nextSentenceFirstSpoken;
           }
         }
@@ -3238,10 +3260,10 @@ export function findMatchingTokenIndex(
   //   엄격한 4어절 연속 일치 또는 11음절(4토큰 이상) 정확 일치로 재동기화 후보를 반환합니다.
   // =========================================================================
   if (missedStreak < 4) {
-    // 대본 맨 첫 어절이 1어절 문장("안녕하세요!")인 경우 첫 발화 시작 감지용 폴백
-    if (startIdx === 0 && remainingSpokenInCurrent === 0 && isTokenMatch(tokens[0], newestSpokenWord)) {
+    // 1어절 문장("안녕하세요!")을 클릭해 시작한 경우 첫 발화 시작 감지용 폴백
+    if (remainingSpokenInCurrent === 0 && missedStreak === 0 && isTokenMatch(tokens[startIdx], newestSpokenWord)) {
       globalAudioState.lastMatchZone = 'Z0';
-      return 0;
+      return startIdx;
     }
     globalAudioState.lastMatchZone = 'NONE';
     return null;
