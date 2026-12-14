@@ -43,6 +43,7 @@ import {
   ChevronDown,
   ChevronUp,
   Edit3,
+  CloudDownload,
 } from 'lucide-react';
 
 interface EditorViewProps {
@@ -64,6 +65,7 @@ interface EditorViewProps {
   cloudConfig: CloudSyncConfig;
   isAutoSyncing?: boolean;
   onOpenCloudSync: (tab?: CloudModalTab) => void;
+  onOpenCloudFileLibrary: () => void;
 }
 
 export const EditorView: React.FC<EditorViewProps> = ({
@@ -85,6 +87,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   cloudConfig,
   isAutoSyncing = false,
   onOpenCloudSync,
+  onOpenCloudFileLibrary,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -880,6 +883,16 @@ export const EditorView: React.FC<EditorViewProps> = ({
             <div className="flex items-center gap-3">
               <button
                 type="button"
+                onClick={onOpenCloudFileLibrary}
+                className="flex items-center gap-2.5 px-5 py-3 rounded-xl bg-blue-600/20 hover:bg-blue-600/35 border border-blue-500/60 text-blue-100 text-base lg:text-lg font-bold transition-colors shadow-sm"
+                title="원하는 파일만 클라우드에 업로드하고 필요한 파일만 골라 불러오기"
+              >
+                <CloudDownload className="w-5 h-5 text-blue-400" />
+                <span>클라우드 파일함</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setIsLibraryOpen(true)}
                 className="flex items-center gap-2.5 px-5 py-3 rounded-xl bg-gray-800/90 hover:bg-gray-700 border border-gray-700 text-white text-base lg:text-lg font-bold transition-colors shadow-sm"
               >
@@ -966,14 +979,25 @@ export const EditorView: React.FC<EditorViewProps> = ({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={handleStartBlankScript}
-              className="mt-8 flex items-center gap-2 px-5 py-2.5 rounded-xl text-base lg:text-lg font-semibold text-gray-400 hover:text-white hover:bg-gray-800/60 transition-colors"
-            >
-              <Edit3 className="w-5 h-5" />
-              <span>파일 없이 직접 대본 쓰기</span>
-            </button>
+            <div className="mt-8 flex flex-wrap items-center justify-center gap-4">
+              <button
+                type="button"
+                onClick={onOpenCloudFileLibrary}
+                className="flex items-center gap-2.5 px-6 py-3 rounded-xl bg-blue-950/50 hover:bg-blue-900/60 border border-blue-500/50 text-blue-200 hover:text-white text-base lg:text-lg font-bold transition-colors"
+              >
+                <CloudDownload className="w-5 h-5 text-blue-400" />
+                <span>클라우드 파일함에서 골라 불러오기</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleStartBlankScript}
+                className="flex items-center gap-2 px-5 py-3 rounded-xl text-base lg:text-lg font-semibold text-gray-400 hover:text-white hover:bg-gray-800/60 transition-colors"
+              >
+                <Edit3 className="w-5 h-5" />
+                <span>파일 없이 직접 대본 쓰기</span>
+              </button>
+            </div>
           </main>
         </div>
       ) : (
@@ -1447,6 +1471,14 @@ export const EditorView: React.FC<EditorViewProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenCloudFileLibrary}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600/20 hover:bg-blue-600/35 border border-blue-500/50 text-blue-200 text-sm font-bold transition-colors"
+                >
+                  <CloudDownload className="w-4 h-4" />
+                  <span>클라우드 파일함</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}

@@ -522,3 +522,393 @@ export async function decodeScriptFromShareHash(
     content: parsed.c,
   };
 }
+
+// =========================================================================
+// GitHub Private Gist 개별 파일 보관함 API (전체 동기화와 완전히 독립된 개별 업로드 · 선택 불러오기)
+// =========================================================================
+
+export const CLOUD_LIBRARY_INDEX_FILENAME = '_prompter_file_library_index.json';
+export const CLOUD_LIBRARY_GIST_DESCRIPTION = '[Smart Teleprompter] 클라우드 개별 파일함';
+const CLOUD_LIBRARY_GIST_ID_KEY = 'prompter_cloud_library_gist_id';
+
+export interface CloudLibraryFileMeta {
+  id: string;
+  fileKey: string;
+  title: string;
+  originalFileName: string;
+  uploadedAt: number;
+  charCount: number;
+}
+
+export interface CloudLibraryUploadInput {
+  title: string;
+  content: string;
+  originalFileName?: string;
+  customSpeakers?: string[];
+  excludedSpeakers?: string[];
+  speakerColors?: Record<string, string>;
+  minSpeakerCount?: number;
+}
+
+export function loadCachedCloudLibraryGistId(): string | null {
+  try {
+    return localStorage.getItem(CLOUD_LIBRARY_GIST_ID_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedCloudLibraryGistId(gistId: string | null): void {
+  try {
+    if (gistId) {
+      localStorage.setItem(CLOUD_LIBRARY_GIST_ID_KEY, gistId);
+    } else {
+      localStorage.removeItem(CLOUD_LIBRARY_GIST_ID_KEY);
+    }
+  } catch {}
+}
+
+async function readGistFileContent(
+  fileObj: { content?: string; truncated?: boolean; raw_url?: string } | undefined
+): Promise<string> {
+  if (!fileObj) return '';
+  if (fileObj.truncated && fileObj.raw_url) {
+    const rawRes = await fetch(fileObj.raw_url);
+    if (!rawRes.ok) {
+      throw new Error(`클라우드 파일 내용 읽기 실패 (HTTP ${rawRes.status})`);
+    }
+    return await rawRes.text();
+  }
+  return fileObj.content || '';
+}
+
+function parseLibraryIndex(
+  indexRaw: string,
+  gistFiles: Record<string, { filename?: string; size?: number }>
+): CloudLibraryFileMeta[] {
+  const existingKeys = new Set(
+    Object.keys(gistFiles).filter((k) => k !== CLOUD_LIBRARY_INDEX_FILENAME && k.startsWith('script_'))
+  );
+
+  const byKey = new Map<string, CloudLibraryFileMeta>();
+  if (indexRaw) {
+    try {
+      const parsed = JSON.parse(indexRaw);
+      if (Array.isArray(parsed?.files)) {
+        for (const item of parsed.files) {
+          if (item && typeof item.fileKey === 'string' && existingKeys.has(item.fileKey)) {
+            byKey.set(item.fileKey, {
+              id: typeof item.id === 'string' ? item.id : item.fileKey,
+              fileKey: item.fileKey,
+              title: typeof item.title === 'string' && item.title.trim() ? item.title : item.fileKey,
+              originalFileName:
+                typeof item.originalFileName === 'string' ? item.originalFileName : `${item.title || '대본'}.txt`,
+              uploadedAt: typeof item.uploadedAt === 'number' ? item.uploadedAt : Date.now(),
+              charCount: typeof item.charCount === 'number' ? item.charCount : 0,
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 인덱스에 누락된 script_*.json 파일이 있으면 자동 복구 목록에 포함
+  existingKeys.forEach((key) => {
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        id: key.replace(/^script_|\.json$/g, ''),
+        fileKey: key,
+        title: key.replace(/^script_|\.json$/g, ''),
+        originalFileName: key,
+        uploadedAt: Date.now(),
+        charCount: 0,
+      });
+    }
+  });
+
+  return Array.from(byKey.values()).sort((a, b) => b.uploadedAt - a.uploadedAt);
+}
+
+export async function findExistingCloudLibraryGist(token: string): Promise<string | null> {
+  const res = await fetch('https://api.github.com/gists?per_page=100', {
+    method: 'GET',
+    headers: githubHeaders(token),
+  });
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw new Error('GitHub 토큰이 유효하지 않거나 만료되었습니다.');
+    }
+    throw new Error(`클라우드 파일함 조회 실패 (HTTP ${res.status})`);
+  }
+
+  const gists: Array<{
+    id: string;
+    files?: Record<string, { filename?: string }>;
+  }> = await res.json();
+
+  const found = gists.find(
+    (g) => g.files && Object.prototype.hasOwnProperty.call(g.files, CLOUD_LIBRARY_INDEX_FILENAME)
+  );
+  if (found) {
+    saveCachedCloudLibraryGistId(found.id);
+    return found.id;
+  }
+  return null;
+}
+
+/**
+ * 클라우드 개별 파일함에 올라가 있는 파일 목록만 조회 (로컬 대본은 전혀 건드리지 않음)
+ */
+export async function listCloudLibraryFiles(
+  token: string,
+  knownGistId?: string | null
+): Promise<{ gistId: string | null; files: CloudLibraryFileMeta[] }> {
+  const cleanToken = token.trim();
+  let targetId = knownGistId || loadCachedCloudLibraryGistId();
+
+  if (targetId) {
+    const res = await fetch(`https://api.github.com/gists/${targetId}`, {
+      method: 'GET',
+      headers: githubHeaders(cleanToken),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const indexRaw = await readGistFileContent(data.files?.[CLOUD_LIBRARY_INDEX_FILENAME]);
+      saveCachedCloudLibraryGistId(targetId);
+      return {
+        gistId: targetId,
+        files: parseLibraryIndex(indexRaw, data.files || {}),
+      };
+    }
+    if (res.status === 401) {
+      throw new Error('GitHub 토큰이 유효하지 않거나 만료되었습니다.');
+    }
+    // 404 등인 경우 재탐색
+    saveCachedCloudLibraryGistId(null);
+    targetId = null;
+  }
+
+  targetId = await findExistingCloudLibraryGist(cleanToken);
+  if (!targetId) {
+    return { gistId: null, files: [] };
+  }
+
+  const res = await fetch(`https://api.github.com/gists/${targetId}`, {
+    method: 'GET',
+    headers: githubHeaders(cleanToken),
+  });
+  if (!res.ok) {
+    throw new Error(`클라우드 파일함 읽기 실패 (HTTP ${res.status})`);
+  }
+  const data = await res.json();
+  const indexRaw = await readGistFileContent(data.files?.[CLOUD_LIBRARY_INDEX_FILENAME]);
+  return {
+    gistId: targetId,
+    files: parseLibraryIndex(indexRaw, data.files || {}),
+  };
+}
+
+/**
+ * 원하는 파일 1개 또는 여러 개를 클라우드 개별 파일함에 추가 업로드 (기존 파일 보존)
+ */
+export async function uploadFilesToCloudLibrary(
+  token: string,
+  items: CloudLibraryUploadInput[],
+  knownGistId?: string | null
+): Promise<{ gistId: string; files: CloudLibraryFileMeta[]; uploadedCount: number }> {
+  const cleanToken = token.trim();
+  if (items.length === 0) {
+    const current = await listCloudLibraryFiles(cleanToken, knownGistId);
+    return { gistId: current.gistId || '', files: current.files, uploadedCount: 0 };
+  }
+
+  const current = await listCloudLibraryFiles(cleanToken, knownGistId);
+  const now = Date.now();
+  const nextMetaList = [...current.files];
+  const gistFilesPayload: Record<string, { content: string }> = {};
+
+  items.forEach((item, idx) => {
+    const safeId = `${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+    const fileKey = `script_${safeId}.json`;
+    const cleanTitle = (item.title || '제목 없음').trim();
+    const originalFileName = item.originalFileName || `${cleanTitle}.txt`;
+    const charCount = item.content.replace(/\s+/g, ' ').trim().length;
+
+    const meta: CloudLibraryFileMeta = {
+      id: safeId,
+      fileKey,
+      title: cleanTitle,
+      originalFileName,
+      uploadedAt: now + idx,
+      charCount,
+    };
+    nextMetaList.unshift(meta);
+
+    const fileBody = {
+      version: 1,
+      id: safeId,
+      title: cleanTitle,
+      originalFileName,
+      uploadedAt: now + idx,
+      content: item.content,
+      ...(Array.isArray(item.customSpeakers) ? { customSpeakers: item.customSpeakers } : {}),
+      ...(Array.isArray(item.excludedSpeakers) ? { excludedSpeakers: item.excludedSpeakers } : {}),
+      ...(item.speakerColors ? { speakerColors: item.speakerColors } : {}),
+      ...(typeof item.minSpeakerCount === 'number' ? { minSpeakerCount: item.minSpeakerCount } : {}),
+    };
+
+    gistFilesPayload[fileKey] = {
+      content: JSON.stringify(fileBody, null, 2),
+    };
+  });
+
+  const sortedMeta = nextMetaList.sort((a, b) => b.uploadedAt - a.uploadedAt);
+  gistFilesPayload[CLOUD_LIBRARY_INDEX_FILENAME] = {
+    content: JSON.stringify({ version: 1, updatedAt: Date.now(), files: sortedMeta }, null, 2),
+  };
+
+  if (current.gistId) {
+    const patchRes = await fetch(`https://api.github.com/gists/${current.gistId}`, {
+      method: 'PATCH',
+      headers: githubHeaders(cleanToken),
+      body: JSON.stringify({
+        description: CLOUD_LIBRARY_GIST_DESCRIPTION,
+        files: gistFilesPayload,
+      }),
+    });
+
+    if (!patchRes.ok) {
+      if (patchRes.status === 401 || patchRes.status === 403) {
+        throw new Error('GitHub 토큰에 gist 쓰기 권한이 없습니다. 토큰 발급 시 [gist] 권한을 체크해 주세요.');
+      }
+      throw new Error(`클라우드 파일 업로드 실패 (HTTP ${patchRes.status})`);
+    }
+
+    saveCachedCloudLibraryGistId(current.gistId);
+    return {
+      gistId: current.gistId,
+      files: sortedMeta,
+      uploadedCount: items.length,
+    };
+  }
+
+  const createRes = await fetch('https://api.github.com/gists', {
+    method: 'POST',
+    headers: githubHeaders(cleanToken),
+    body: JSON.stringify({
+      description: CLOUD_LIBRARY_GIST_DESCRIPTION,
+      public: false,
+      files: gistFilesPayload,
+    }),
+  });
+
+  if (!createRes.ok) {
+    if (createRes.status === 401 || createRes.status === 403) {
+      throw new Error('GitHub 토큰에 gist 생성 권한이 없습니다. 토큰 발급 시 [gist] 권한을 체크해 주세요.');
+    }
+    throw new Error(`클라우드 파일함 생성 실패 (HTTP ${createRes.status})`);
+  }
+
+  const created = await createRes.json();
+  saveCachedCloudLibraryGistId(created.id);
+  return {
+    gistId: created.id,
+    files: sortedMeta,
+    uploadedCount: items.length,
+  };
+}
+
+/**
+ * 클라우드 개별 파일함에서 사용자가 선택한 특정 파일(들)만 다운로드해 Script 객체로 반환
+ */
+export async function downloadCloudLibraryFiles(
+  token: string,
+  gistId: string,
+  fileKeys: string[]
+): Promise<Script[]> {
+  if (fileKeys.length === 0) return [];
+  const res = await fetch(`https://api.github.com/gists/${gistId}`, {
+    method: 'GET',
+    headers: githubHeaders(token),
+  });
+
+  if (!res.ok) {
+    throw new Error(`선택한 파일 불러오기 실패 (HTTP ${res.status})`);
+  }
+
+  const data = await res.json();
+  const results: Script[] = [];
+  const now = Date.now();
+
+  for (let i = 0; i < fileKeys.length; i++) {
+    const key = fileKeys[i];
+    const fileObj = data.files?.[key];
+    if (!fileObj) continue;
+    const rawText = await readGistFileContent(fileObj);
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed.content === 'string') {
+        results.push({
+          id: `cloud-${parsed.id || key}-${now}-${i}`,
+          title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title : '불러온 대본',
+          content: parsed.content,
+          updatedAt: now + i,
+          ...(Array.isArray(parsed.customSpeakers) ? { customSpeakers: parsed.customSpeakers } : {}),
+          ...(Array.isArray(parsed.excludedSpeakers) ? { excludedSpeakers: parsed.excludedSpeakers } : {}),
+          ...(parsed.speakerColors && typeof parsed.speakerColors === 'object'
+            ? { speakerColors: parsed.speakerColors }
+            : {}),
+          ...(typeof parsed.minSpeakerCount === 'number'
+            ? { minSpeakerCount: parsed.minSpeakerCount }
+            : {}),
+        });
+      }
+    } catch {
+      if (rawText.trim()) {
+        results.push({
+          id: `cloud-${key}-${now}-${i}`,
+          title: key.replace(/^script_|\.json$/g, ''),
+          content: rawText,
+          updatedAt: now + i,
+        });
+      }
+    }
+  }
+
+  if (results.length === 0) {
+    throw new Error('선택한 파일의 내용을 찾을 수 없습니다.');
+  }
+
+  return results;
+}
+
+/**
+ * 클라우드 개별 파일함에서 특정 파일 1개만 삭제
+ */
+export async function deleteCloudLibraryFile(
+  token: string,
+  gistId: string,
+  fileKey: string,
+  currentFiles: CloudLibraryFileMeta[]
+): Promise<CloudLibraryFileMeta[]> {
+  const nextFiles = currentFiles.filter((f) => f.fileKey !== fileKey);
+  const res = await fetch(`https://api.github.com/gists/${gistId}`, {
+    method: 'PATCH',
+    headers: githubHeaders(token),
+    body: JSON.stringify({
+      files: {
+        [fileKey]: null,
+        [CLOUD_LIBRARY_INDEX_FILENAME]: {
+          content: JSON.stringify({ version: 1, updatedAt: Date.now(), files: nextFiles }, null, 2),
+        },
+      },
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`클라우드 파일 삭제 실패 (HTTP ${res.status})`);
+  }
+
+  return nextFiles;
+}

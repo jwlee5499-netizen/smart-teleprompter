@@ -22,6 +22,7 @@ import { PrompterScreen } from './components/PrompterScreen';
 import { ControlBar } from './components/ControlBar';
 import { SettingsModal } from './components/SettingsModal';
 import { CloudSyncModal, CloudModalTab } from './components/CloudSyncModal';
+import { CloudFileLibraryModal } from './components/CloudFileLibraryModal';
 
 const DEFAULT_SAMPLE_SCRIPT = `# 1. 토크형 오프닝 (출연자별 색상 구분)
 {노랑} [진행자] 안녕하세요, 반갑습니다! 오늘 스마트 음성 추적 프롬프터 시연에 오신 여러분을 진심으로 환영합니다.
@@ -113,6 +114,7 @@ export function App() {
   // 4. 클라우드 동기화 · 백업 · 공유 상태
   const [cloudConfig, setCloudConfig] = useState<CloudSyncConfig>(() => loadCloudSyncConfig());
   const [isCloudModalOpen, setIsCloudModalOpen] = useState<boolean>(false);
+  const [isCloudFileLibraryOpen, setIsCloudFileLibraryOpen] = useState<boolean>(false);
   const [cloudModalTab, setCloudModalTab] = useState<CloudModalTab>('cloud');
   const [isAutoSyncing, setIsAutoSyncing] = useState<boolean>(false);
   const [toastNotice, setToastNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -608,9 +610,10 @@ export function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // 모달이 열려 있을 때는 ESC로 모달만 닫고 프롬프터 단축키는 차단
-      if (isSettingsOpen || isCloudModalOpen) {
+      if (isSettingsOpen || isCloudModalOpen || isCloudFileLibraryOpen) {
         if (e.code === 'Escape') {
           e.preventDefault();
+          if (isCloudFileLibraryOpen) setIsCloudFileLibraryOpen(false);
           if (isCloudModalOpen) setIsCloudModalOpen(false);
           if (isSettingsOpen) setIsSettingsOpen(false);
         }
@@ -663,7 +666,7 @@ export function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [mode, isSettingsOpen, isCloudModalOpen, handleTogglePlay, handleRewindLine, handleAdvanceLine, handleReset, handleBackToEdit]);
+  }, [mode, isSettingsOpen, isCloudModalOpen, isCloudFileLibraryOpen, handleTogglePlay, handleRewindLine, handleAdvanceLine, handleReset, handleBackToEdit]);
 
   // Cloud Sync & Backup Handlers
   const handleUpdateCloudConfig = useCallback((updates: Partial<CloudSyncConfig>) => {
@@ -770,7 +773,7 @@ export function App() {
     }
   };
 
-  const isAnyModalOpen = isSettingsOpen || isCloudModalOpen;
+  const isAnyModalOpen = isSettingsOpen || isCloudModalOpen || isCloudFileLibraryOpen;
 
   return (
     <div className="w-screen h-screen overflow-hidden select-none">
@@ -799,6 +802,7 @@ export function App() {
           cloudConfig={cloudConfig}
           isAutoSyncing={isAutoSyncing}
           onOpenCloudSync={handleOpenCloudModal}
+          onOpenCloudFileLibrary={() => setIsCloudFileLibraryOpen(true)}
         />
       ) : (
         <>
@@ -864,6 +868,25 @@ export function App() {
         onUpdateCloudConfig={handleUpdateCloudConfig}
         onDisconnectCloud={handleDisconnectCloud}
         onApplyImportedScripts={handleApplyImportedScripts}
+      />
+
+      {/* Dedicated Per-File Cloud Upload & Selective Load Modal */}
+      <CloudFileLibraryModal
+        isOpen={isCloudFileLibraryOpen}
+        onClose={() => setIsCloudFileLibraryOpen(false)}
+        cloudConfig={cloudConfig}
+        activeScript={activeScript}
+        onUpdateCloudConfig={handleUpdateCloudConfig}
+        onLoadSelectedScripts={(loaded) => {
+          if (loaded.length === 0) return;
+          const { merged } = mergeScripts(scripts, loaded);
+          setScripts(merged);
+          setCurrentScriptId(loaded[0].id);
+          setMode('edit');
+          setEditorStage('ready');
+        }}
+        onNotifySuccess={(msg) => showToast(msg, 'success')}
+        onNotifyError={(msg) => showToast(msg, 'error')}
       />
 
       {/* Floating Toast Notification */}
