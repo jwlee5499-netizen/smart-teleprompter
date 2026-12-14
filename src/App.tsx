@@ -6,6 +6,8 @@ import {
   isSkippableToken,
   SpeechTracker,
   globalAudioState,
+  clearVoiceDebugLog,
+  pushVoiceDebugLog,
 } from './utils/speechRecognition';
 import {
   loadCloudSyncConfig,
@@ -487,6 +489,9 @@ export function App() {
           curIdx,
           effectiveMissedStreak
         );
+        const tsShort = Math.round(now % 100000);
+        const tagIF = isFinal ? 'F' : 'I';
+        const curTokLabel = `${curIdx}:${tokens[curIdx]?.word || ''}(s${tokens[curIdx]?.sentenceIndex ?? -1})`;
 
         if (matchIdx !== null && matchIdx >= curIdx) {
           // 현재 위치에서 매칭 위치 사이에 건너뛴 '실제 발화 문장' 개수(spokenSentDelta) 계산
@@ -535,6 +540,9 @@ export function App() {
             lastSentenceAdvanceTimeRef.current > 0 &&
             now - lastSentenceAdvanceTimeRef.current < requiredDwellMs
           ) {
+            pushVoiceDebugLog(
+              `[${tsShort}][${tagIF}] DWELL_BLOCK cur=${curTokLabel} -> ${matchIdx}:${tokens[matchIdx]?.word}(s${targetSent}) zone=${globalAudioState.lastMatchZone} | "${transcript}"`
+            );
             return;
           }
 
@@ -557,6 +565,9 @@ export function App() {
                 time: now,
               };
               globalAudioState.matchStatus = 'resyncing';
+              pushVoiceDebugLog(
+                `[${tsShort}][${tagIF}] PENDING_FAR cur=${curTokLabel} -> ${matchIdx}:${tokens[matchIdx]?.word}(s${targetSent}) zone=${globalAudioState.lastMatchZone} | "${transcript}"`
+              );
               return;
             }
             pendingFarJumpRef.current = null;
@@ -569,6 +580,10 @@ export function App() {
             // 이전 문장 끝 어절이 새 문장 짧은 interim 앞에 붙어 오점프를 유발하지 않도록 꼬리 버퍼 초기화
             tracker.clearContextTail();
           }
+
+          pushVoiceDebugLog(
+            `[${tsShort}][${tagIF}] MATCH cur=${curTokLabel} -> ${matchIdx}:${tokens[matchIdx]?.word}(s${targetSent}) zone=${globalAudioState.lastMatchZone} dSent=${spokenSentDelta} ms=${effectiveMissedStreak} | "${transcript}"`
+          );
 
           const jumpDist = matchIdx - curIdx;
           tokenIndexRef.current = matchIdx;
@@ -586,6 +601,9 @@ export function App() {
             speechMatchHandlerRef.current(matchIdx);
           }
         } else {
+          pushVoiceDebugLog(
+            `[${tsShort}][${tagIF}] MISS cur=${curTokLabel} ms=${effectiveMissedStreak} | "${transcript}"`
+          );
           // 50ms 단위로 들어오는 부분 음절 interim마다 카운트가 폭증하지 않도록 450ms 간격(또는 문장 확정 시)으로만 누적
           if (isFinal || now - lastMissIncrementTimeRef.current >= 450) {
             missedMatchStreakRef.current = Math.min(20, missedMatchStreakRef.current + 1);
@@ -663,6 +681,17 @@ export function App() {
     lastManualJumpTimeRef.current = performance.now();
     resetVoiceJumpLocks();
     globalAudioState.matchStatus = 'idle';
+    const header = [
+      `=== Smart Teleprompter Voice Debug Log (lines=${lines.length}, tokens=${tokens.length}) ===`,
+      ...lines.slice(0, 14).map(
+        (l, idx) =>
+          `L${idx}(s${l.sentenceIndex}${l.isNonSpokenInsert ? ',NON_SPOKEN' : ''}): ${l.tokens
+            .map((t) => `${t.index}:${t.word}`)
+            .join(' ')}`
+      ),
+      '--- Events ---',
+    ];
+    clearVoiceDebugLog(header);
     setMode('prompt');
     setIsPlaying(true);
     hasSpokenStartedRef.current = false;
@@ -674,7 +703,7 @@ export function App() {
     setElapsedSeconds(0);
     setProgressPercent(0);
     setSpeechError(null);
-  }, []);
+  }, [lines, tokens, resetVoiceJumpLocks]);
 
   const handleUpdateSettings = useCallback((newSettings: Partial<PrompterSettings>) => {
     setSettings((prev) => ({ ...prev, ...newSettings }));
@@ -709,10 +738,13 @@ export function App() {
       lastManualJumpTimeRef.current = performance.now();
       setHasSpokenStarted(false); // 수동 스크롤/휠로 위치를 바꾼 경우 화자가 다시 읽을 때까지 대기
     } else if (index > tokenIndexRef.current) {
-      // 수동 자동 스크롤 모드 중에는 ref만 조용히 동기화해 불필요한 App/PrompterScreen 리렌더링 차단
+      // 수동 자동 스크롤 또는 의역 순항 중에는 ref만 조용히 동기화해 불필요한 App/PrompterScreen 리렌더링 차단
+      pushVoiceDebugLog(
+        `[${Math.round(performance.now() % 100000)}] GLIDE_SYNC ${tokenIndexRef.current} -> ${index}:${tokens[index]?.word || ''}(s${tokens[index]?.sentenceIndex ?? -1})`
+      );
       tokenIndexRef.current = index;
     }
-  }, [resetVoiceJumpLocks]);
+  }, [resetVoiceJumpLocks, tokens]);
 
   const handleHoverTokenIndex = useCallback((index: number | null) => {
     hoveredTokenIndexRef.current = index;

@@ -17,9 +17,11 @@ import {
   RefreshCw,
   SkipBack,
   SkipForward,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { PrompterSettings } from '../types';
-import { globalAudioState } from '../utils/speechRecognition';
+import { globalAudioState, getVoiceDebugLogText } from '../utils/speechRecognition';
 
 /**
  * 격리된 경량 마이크 볼륨 LED 컴포넌트:
@@ -161,7 +163,19 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
   const [isVisible, setIsVisible] = useState(true);
   const [isHoveringControls, setIsHoveringControls] = useState(false);
   const [showLiveSpeechHud, setShowLiveSpeechHud] = useState(true);
+  const [copiedDebugLog, setCopiedDebugLog] = useState(false);
   const isVisibleRef = useRef(isVisible);
+
+  const handleCopyDebugLog = async () => {
+    const text = getVoiceDebugLogText();
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedDebugLog(true);
+      setTimeout(() => setCopiedDebugLog(false), 2000);
+    } catch {
+      window.prompt('아래 진단 로그를 전체 복사(Ctrl+C)해 주세요:', text);
+    }
+  };
   isVisibleRef.current = isVisible;
 
   // Auto-hide controls when playing and mouse is inactive (200ms 쓰로틀링 + passive 리스너로 스크롤 중 메인 스레드 부하 차단)
@@ -304,6 +318,20 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
 
                     {/* 실시간 마이크 볼륨 레벨 바 (격리된 경량 5개 LED) */}
                     <MicVolumeMeter active={isListening && settings.voiceTracking} />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleCopyDebugLog}
+                    title="방금 음성인식된 텍스트와 스크롤 매칭 진단 로그를 클립보드에 복사합니다"
+                    className={`flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-bold border transition-colors ${
+                      copiedDebugLog
+                        ? 'bg-emerald-700/90 border-emerald-400 text-white'
+                        : 'bg-[#1c1d24] hover:bg-gray-700 border-gray-700 text-gray-200'
+                    }`}
+                  >
+                    {copiedDebugLog ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                    <span>{copiedDebugLog ? '복사됨!' : '진단 로그 복사'}</span>
                   </button>
                 </div>
               ) : (

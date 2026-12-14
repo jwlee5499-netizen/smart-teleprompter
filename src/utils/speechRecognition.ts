@@ -6,7 +6,28 @@ export const globalAudioState = {
   lastTranscript: '',
   lastTranscriptTime: 0,
   matchStatus: 'idle' as 'idle' | 'matched' | 'searching' | 'resyncing',
+  lastMatchZone: 'NONE' as string,
+  debugLog: [] as string[],
 };
+
+export function clearVoiceDebugLog(headerLines: string[] = []): void {
+  globalAudioState.debugLog = [...headerLines];
+}
+
+export function pushVoiceDebugLog(entry: string): void {
+  globalAudioState.debugLog.push(entry);
+  if (globalAudioState.debugLog.length > 90) {
+    // 앞쪽 대본 구조 헤더(최대 16줄)는 보존하고 오래된 이벤트만 회전
+    globalAudioState.debugLog.splice(16, globalAudioState.debugLog.length - 90);
+  }
+}
+
+export function getVoiceDebugLogText(): string {
+  if (globalAudioState.debugLog.length === 0) {
+    return '[Smart Teleprompter 진단 로그] 아직 기록된 음성 인식 이벤트가 없습니다. 프롬프터를 시작하고 말씀하신 뒤 다시 눌러 주세요.';
+  }
+  return globalAudioState.debugLog.join('\n');
+}
 
 interface IWindow extends Window {
   SpeechRecognition?: any;
@@ -2782,6 +2803,7 @@ export function findMatchingTokenIndex(
   //   (1어절 문장 "안녕하세요!"처럼 이미 끝난 문장에서는 Zone 1이 0번을 다시 반환해 Zone 2를 막는 버그를 원천 차단!)
   // =========================================================================
   if (remainingSpokenInCurrent > 0) {
+    globalAudioState.lastMatchZone = 'Z1';
 
   // 1-A) Zone 1 내 3어절 연속 일치 (최신 끝부분부터 탐색하되, 가장 가까운 앞쪽 토큰 우선)
   if (spokenWords.length >= 3) {
@@ -3023,6 +3045,7 @@ export function findMatchingTokenIndex(
   //      최소 2회 이상 미매칭(missedStreak >= 2) + 다음 문장 엄격 3어절 연속 일치가 아니면 절대 넘어가지 않습니다!
   // =========================================================================
   if (nextSentenceStart !== -1 && nextSentenceEnd >= nextSentenceStart) {
+    globalAudioState.lastMatchZone = 'Z2';
     let nextSentenceHeadEnd = nextSentenceStart;
     let nextSentenceHeadEnd6 = nextSentenceStart;
     let lastSpokenInNextSentence = nextSentenceStart;
@@ -3217,10 +3240,14 @@ export function findMatchingTokenIndex(
   if (missedStreak < 4) {
     // 대본 맨 첫 어절이 1어절 문장("안녕하세요!")인 경우 첫 발화 시작 감지용 폴백
     if (startIdx === 0 && remainingSpokenInCurrent === 0 && isTokenMatch(tokens[0], newestSpokenWord)) {
+      globalAudioState.lastMatchZone = 'Z0';
       return 0;
     }
+    globalAudioState.lastMatchZone = 'NONE';
     return null;
   }
+
+  globalAudioState.lastMatchZone = 'Z3/4';
 
   const farStart = nextSentenceEnd !== -1 ? nextSentenceEnd + 1 : currentSentenceEnd + 2;
   if (farStart >= tokens.length) return null;
