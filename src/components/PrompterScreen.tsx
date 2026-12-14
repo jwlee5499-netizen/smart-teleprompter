@@ -178,8 +178,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     }
 
     const guideY = viewportHeight * (settings.guidePosition / 100);
-    const viewportTop = viewport.getBoundingClientRect().top;
-    const currentScrollY = scrollYRef.current;
+    const trackRect = track.getBoundingClientRect();
 
     const cache =
       tokenYCacheRef.current.length === len ? tokenYCacheRef.current : new Float32Array(len);
@@ -189,8 +188,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       const el = tokenElementsRef.current[i];
       if (el) {
         const rect = el.getBoundingClientRect();
-        const visualCenterY = rect.top + rect.height / 2 - viewportTop;
-        const y = Math.max(0, currentScrollY + (visualCenterY - guideY));
+        const centerY = rect.top + rect.height / 2;
+        const offsetFromTrackTop = settings.mirrorVertical
+          ? trackRect.bottom - centerY
+          : centerY - trackRect.top;
+        const y = Math.max(0, offsetFromTrackTop - guideY);
         cache[i] = y;
         lastValidY = y;
       } else {
@@ -200,7 +202,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
     tokenYCacheRef.current = cache;
     layoutCacheValidRef.current = true;
-  }, [tokens, settings.guidePosition]);
+  }, [tokens, settings.guidePosition, settings.mirrorVertical, settings.mirrorHorizontal]);
 
   /**
    * Compute continuous target scrollY and strict unread-text ceiling for a token (O(1) cached lookup, 0 DOM reads):
@@ -469,6 +471,8 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
     settings.lineHeight,
     settings.marginHorizontal,
     settings.guidePosition,
+    settings.mirrorVertical,
+    settings.mirrorHorizontal,
     rebuildLayoutCache,
   ]);
 
@@ -1054,7 +1058,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
           {tokens.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center py-12 text-gray-400">
               <p className="text-2xl font-bold mb-2">대본 내용이 비어 있습니다</p>
-              <p className="text-base font-normal">좌측 상단의 &apos;대본 편집&apos; 버튼을 눌러 발표 대본을 입력해 주세요.</p>
+              <p className="text-base font-normal">좌측 상단의 &apos;대본으로&apos; 버튼을 눌러 발표 대본을 입력해 주세요.</p>
             </div>
           ) : (
             lines.map((line) => {

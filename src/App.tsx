@@ -59,14 +59,48 @@ const DEFAULT_SETTINGS: PrompterSettings = {
 };
 
 export function App() {
-  // 1. 대본 목록 로드 및 상태
+  // 1. 대본 목록 로드 및 상태 (손상된 localStorage 항목 필터링 포함)
   const [scripts, setScripts] = useState<Script[]>(() => {
     try {
       const saved = localStorage.getItem('prompter_scripts');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
+        if (Array.isArray(parsed)) {
+          const valid: Script[] = parsed
+            .filter((item): item is Partial<Script> & { content: string } =>
+              Boolean(item && typeof item === 'object' && typeof item.content === 'string')
+            )
+            .map((item, idx) => ({
+              id:
+                typeof item.id === 'string' && item.id.trim()
+                  ? item.id
+                  : `restored-${Date.now()}-${idx}`,
+              title: typeof item.title === 'string' ? item.title : '제목 없음',
+              content: item.content,
+              updatedAt:
+                typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
+                  ? item.updatedAt
+                  : Date.now(),
+              ...(Array.isArray(item.customSpeakers)
+                ? { customSpeakers: item.customSpeakers.filter((x): x is string => typeof x === 'string') }
+                : {}),
+              ...(Array.isArray(item.excludedSpeakers)
+                ? {
+                    excludedSpeakers: item.excludedSpeakers.filter(
+                      (x): x is string => typeof x === 'string'
+                    ),
+                  }
+                : {}),
+              ...(item.speakerColors && typeof item.speakerColors === 'object'
+                ? { speakerColors: item.speakerColors }
+                : {}),
+              ...(typeof item.minSpeakerCount === 'number' && Number.isFinite(item.minSpeakerCount)
+                ? { minSpeakerCount: item.minSpeakerCount }
+                : {}),
+            }));
+          if (valid.length > 0) {
+            return valid;
+          }
         }
       }
     } catch (e) {}
@@ -84,12 +118,32 @@ export function App() {
     return scripts[0]?.id || 'default-script';
   });
 
-  // 2. 프롬프터 설정 상태
+  // 2. 프롬프터 설정 상태 (범위 검증 포함)
   const [settings, setSettings] = useState<PrompterSettings>(() => {
     try {
       const saved = localStorage.getItem('prompter_settings');
       if (saved) {
-        return { ...DEFAULT_SETTINGS, ...JSON.parse(saved) };
+        const raw = JSON.parse(saved);
+        if (raw && typeof raw === 'object') {
+          const merged = { ...DEFAULT_SETTINGS, ...raw };
+          const clamp = (val: unknown, min: number, max: number, fallback: number) =>
+            typeof val === 'number' && Number.isFinite(val)
+              ? Math.min(max, Math.max(min, val))
+              : fallback;
+          return {
+            ...merged,
+            fontSize: clamp(merged.fontSize, 24, 160, DEFAULT_SETTINGS.fontSize),
+            lineHeight: clamp(merged.lineHeight, 1.2, 2.6, DEFAULT_SETTINGS.lineHeight),
+            marginHorizontal: clamp(
+              merged.marginHorizontal,
+              5,
+              35,
+              DEFAULT_SETTINGS.marginHorizontal
+            ),
+            scrollSpeed: clamp(merged.scrollSpeed, 5, 100, DEFAULT_SETTINGS.scrollSpeed),
+            guidePosition: clamp(merged.guidePosition, 15, 65, DEFAULT_SETTINGS.guidePosition),
+          };
+        }
       }
     } catch (e) {}
     return DEFAULT_SETTINGS;
@@ -188,10 +242,51 @@ export function App() {
   ]);
 
   // Helper: read current active sentence index directly from tokenIndexRef (zero React re-render overhead)
+  // 발화 중 직전 문장 마지막 어절에 도달해 화면이 이미 다음 문장으로 넘어간 경우, 가이드라인 위에 실제 표시된 문장 기준으로 계산
   const getCurrentSentenceIndex = useCallback(() => {
-    const sIdx = tokens[tokenIndexRef.current]?.sentenceIndex;
-    return typeof sIdx === 'number' && sIdx >= 0 ? sIdx : 0;
+    const idx = tokenIndexRef.current;
+    const sIdx = tokens[idx]?.sentenceIndex;
+    if (typeof sIdx !== 'number' || sIdx < 0) return 0;
+
+    if (hasSpokenStartedRef.current) {
+      let sentEnd = idx;
+      while (sentEnd + 1 < tokens.length && tokens[sentEnd + 1].sentenceIndex === sIdx) {
+        sentEnd++;
+      }
+      let lastSpokenInSent = idx;
+      for (let k = idx; k <= sentEnd; k++) {
+        if (!isSkippableToken(tokens[k])) {
+          lastSpokenInSent = k;
+        }
+      }
+      if (idx >= lastSpokenInSent) {
+        for (let k = sentEnd + 1; k < tokens.length; k++) {
+          if (!isSkippableToken(tokens[k]) && tokens[k].sentenceIndex > sIdx) {
+            return tokens[k].sentenceIndex;
+          }
+        }
+      }
+    }
+
+    return sIdx;
   }, [tokens]);
+
+  const handleSelectScript = useCallback(
+    (id: string) => {
+      resetVoiceJumpLocks();
+      setCurrentScriptId(id);
+      setIsPlaying(false);
+      hasSpokenStartedRef.current = false;
+      setHasSpokenStarted(false);
+      tokenIndexRef.current = 0;
+      setCurrentSpokenTokenIndex(0);
+      setManualJumpRevision(0);
+      setResetRevision((r) => r + 1);
+      setElapsedSeconds(0);
+      setProgressPercent(0);
+    },
+    [resetVoiceJumpLocks]
+  );
 
   // NG 대처: 왼쪽 화살표(←) 누르면 정확히 '한 문장 위로' 이동 (다시 말하기 시작할 때까지 대기)
   const handleRewindLine = useCallback(() => {
@@ -274,16 +369,22 @@ export function App() {
         );
 
         if (existingDuplicate) {
-          setCurrentScriptId(existingDuplicate.id);
+          handleSelectScript(existingDuplicate.id);
         } else {
           const incomingScript: Script = {
             id: `shared-${now}`,
             title: shared.title,
             content: shared.content,
             updatedAt: now,
+            ...(shared.customSpeakers ? { customSpeakers: shared.customSpeakers } : {}),
+            ...(shared.excludedSpeakers ? { excludedSpeakers: shared.excludedSpeakers } : {}),
+            ...(shared.speakerColors ? { speakerColors: shared.speakerColors } : {}),
+            ...(typeof shared.minSpeakerCount === 'number'
+              ? { minSpeakerCount: shared.minSpeakerCount }
+              : {}),
           };
           setScripts((prev) => [incomingScript, ...prev]);
-          setCurrentScriptId(incomingScript.id);
+          handleSelectScript(incomingScript.id);
         }
         setMode('edit');
         setEditorStage('ready');
@@ -296,7 +397,7 @@ export function App() {
     importFromHash();
     window.addEventListener('hashchange', importFromHash);
     return () => window.removeEventListener('hashchange', importFromHash);
-  }, [showToast]);
+  }, [showToast, handleSelectScript]);
 
   // Auto-sync to GitHub Private Gist (debounced 3 seconds after script edits when enabled)
   useEffect(() => {
@@ -692,7 +793,7 @@ export function App() {
       if (importMode === 'replace') {
         setScripts(payload.scripts);
         if (payload.scripts[0]) {
-          setCurrentScriptId(payload.scripts[0].id);
+          handleSelectScript(payload.scripts[0].id);
         }
         return {
           addedCount: payload.scripts.length,
@@ -701,10 +802,10 @@ export function App() {
         };
       }
 
-      const { merged, addedCount, updatedCount } = mergeScripts(scripts, payload.scripts);
+      const { merged, addedCount, updatedCount, primaryId } = mergeScripts(scripts, payload.scripts);
       setScripts(merged);
-      if (addedCount > 0 && merged[0]) {
-        setCurrentScriptId(merged[0].id);
+      if (primaryId && (addedCount > 0 || !merged.some((s) => s.id === currentScriptId))) {
+        handleSelectScript(primaryId);
       }
       return {
         addedCount,
@@ -712,40 +813,28 @@ export function App() {
         totalCount: merged.length,
       };
     },
-    [scripts]
+    [scripts, currentScriptId, handleSelectScript]
   );
 
-  // 여러 대본 파일(.txt/.md) 한꺼번에 보관함에 저장
+  // 여러 대본 파일(.txt/.md/.hwp/.hwpx/.docx) 한꺼번에 보관함에 저장 (중복 재업로드 시 해당 대본으로 즉시 전환)
   const handleImportMultipleScripts = useCallback(
     (imported: Script[]) => {
       if (imported.length === 0) return;
-      const { merged, addedCount, updatedCount } = mergeScripts(scripts, imported);
+      const { merged, addedCount, updatedCount, primaryId } = mergeScripts(scripts, imported);
       setScripts(merged);
-      setCurrentScriptId(imported[0].id);
+      if (primaryId) {
+        handleSelectScript(primaryId);
+      }
       showToast(
         addedCount > 0
           ? `${addedCount}개의 대본을 보관함에 저장했습니다.`
           : updatedCount > 0
           ? `${updatedCount}개의 대본을 업데이트했습니다.`
-          : '동일한 내용의 대본이 이미 보관함에 있습니다.'
+          : '동일한 내용의 대본이 이미 보관함에 있어 바로 열었습니다.'
       );
     },
-    [scripts, showToast]
+    [scripts, showToast, handleSelectScript]
   );
-
-  // Script CRUD Handlers
-  const handleSelectScript = (id: string) => {
-    setCurrentScriptId(id);
-    setIsPlaying(false);
-    hasSpokenStartedRef.current = false;
-    setHasSpokenStarted(false);
-    tokenIndexRef.current = 0;
-    setCurrentSpokenTokenIndex(0);
-    setManualJumpRevision(0);
-    setResetRevision((r) => r + 1);
-    setElapsedSeconds(0);
-    setProgressPercent(0);
-  };
 
   const handleUpdateScript = (id: string, updates: Partial<Script>) => {
     setScripts((prev) =>
@@ -875,13 +964,15 @@ export function App() {
         isOpen={isCloudFileLibraryOpen}
         onClose={() => setIsCloudFileLibraryOpen(false)}
         cloudConfig={cloudConfig}
-        activeScript={activeScript}
+        activeScript={mode === 'prompt' || editorStage === 'ready' ? activeScript : undefined}
         onUpdateCloudConfig={handleUpdateCloudConfig}
         onLoadSelectedScripts={(loaded) => {
           if (loaded.length === 0) return;
-          const { merged } = mergeScripts(scripts, loaded);
+          const { merged, primaryId } = mergeScripts(scripts, loaded);
           setScripts(merged);
-          setCurrentScriptId(loaded[0].id);
+          if (primaryId) {
+            handleSelectScript(primaryId);
+          }
           setMode('edit');
           setEditorStage('ready');
         }}

@@ -98,17 +98,34 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
 
-  // ESC 키로 보관함 서랍 닫기
+  // ESC 키로 보관함 서랍·출연자 패널·드래그 오버레이 닫기 + OS 드래그 취소 시 오버레이 고착 방지
   useEffect(() => {
-    if (!isLibraryOpen) return;
+    const clearDrag = () => setIsDraggingFile(false);
+    window.addEventListener('dragend', clearDrag);
+    window.addEventListener('drop', clearDrag);
+    return () => {
+      window.removeEventListener('dragend', clearDrag);
+      window.removeEventListener('drop', clearDrag);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isLibraryOpen && !isSpeakerPanelOpen && !isDraggingFile) return;
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setIsLibraryOpen(false);
+        if (isDraggingFile) {
+          setIsDraggingFile(false);
+          return;
+        }
+        // 모달이 위에 열려 있을 때는 App의 모달 ESC 핸들러에 양보
+        if (document.querySelector('.fixed.inset-0.z-50')) return;
+        if (isLibraryOpen) setIsLibraryOpen(false);
+        if (isSpeakerPanelOpen) setIsSpeakerPanelOpen(false);
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [isLibraryOpen]);
+  }, [isLibraryOpen, isSpeakerPanelOpen, isDraggingFile]);
 
   // 출연자(발표자) 추가 / 이름 변경 / 색상 선택 UI 상태
   const [isAddingSpeaker, setIsAddingSpeaker] = useState<boolean>(false);
@@ -492,6 +509,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
     const textScripts: Script[] = [];
     const now = Date.now();
+    let importedBackup = false;
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -505,6 +523,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           const text = await file.text();
           const payload = parseBackupJson(text);
           onImportBackupPayload(payload);
+          importedBackup = true;
         } else {
           const extractedText = await extractTextFromDocumentFile(file);
           const title = file.name.replace(/\.[^/.]+$/, '') || `대본 ${i + 1}`;
@@ -522,6 +541,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
     if (textScripts.length > 0) {
       onImportScripts(textScripts);
+    }
+    if (textScripts.length > 0 || importedBackup) {
       setIsLibraryOpen(false);
       setIsEditingText(false);
       setIsSpeakerPanelOpen(false);
@@ -583,6 +604,15 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setIsEditingText(true);
     setIsSpeakerPanelOpen(false);
     onChangeViewStage('ready');
+  };
+
+  const handleClickStartPrompter = () => {
+    if (wordCount === 0) {
+      onNotifyError('대본 내용이 비어 있습니다. 파일을 불러오거나 대본 내용을 입력해 주세요.');
+      setIsEditingText(true);
+      return;
+    }
+    onStartPrompter();
   };
 
   const renderPreviewLines = (largeMode: boolean) => (
@@ -666,7 +696,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   return (
     <div
-      className="flex flex-col h-screen bg-[#0b0c10] text-gray-100 overflow-hidden font-sans relative"
+      className="flex flex-col h-screen bg-[#0b0c10] text-gray-100 overflow-hidden font-sans relative break-keep"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -1105,7 +1135,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
               {/* 프롬프터 시작 (Primary CTA) */}
               <button
                 type="button"
-                onClick={onStartPrompter}
+                onClick={handleClickStartPrompter}
                 className="flex items-center gap-2.5 px-6 lg:px-7 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-2xl font-extrabold text-lg shadow-xl shadow-blue-600/30 transition-all transform active:scale-95 whitespace-nowrap"
               >
                 <Play className="w-5 h-5 fill-current" />

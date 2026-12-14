@@ -2682,6 +2682,12 @@ export class SpeechTracker {
       this.recognition.maxAlternatives = 1;
       this.recognition.lang = this.language;
 
+      this.recognition.onstart = () => {
+        if (this.isListeningRequested && this.onStateChangeCallback) {
+          this.onStateChangeCallback(true);
+        }
+      };
+
       this.recognition.onresult = (event: any) => {
         if (!this.isListeningRequested) return;
         const latestIdx = event.results.length - 1;
@@ -2859,6 +2865,9 @@ export class SpeechTracker {
         if (AudioCtx) {
           const ctx = new AudioCtx();
           this.audioContext = ctx;
+          if (ctx.state === 'suspended') {
+            ctx.resume().catch(() => {});
+          }
           const source = ctx.createMediaStreamSource(stream);
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 128;
@@ -2953,9 +2962,6 @@ export class SpeechTracker {
       this.recognition.lang = this.language;
       try {
         this.recognition.start();
-        if (this.onStateChangeCallback) {
-          this.onStateChangeCallback(true);
-        }
       } catch (e: any) {
         if (e.name === 'InvalidStateError') {
           // 이미 동작 중인 경우 정상 리스닝 상태로 유지

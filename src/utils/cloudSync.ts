@@ -38,6 +38,7 @@ export function clearCloudSyncConfig(): void {
   try {
     localStorage.removeItem(CLOUD_CONFIG_STORAGE_KEY);
   } catch (e) {}
+  saveCachedCloudLibraryGistId(null);
 }
 
 /**
@@ -49,19 +50,21 @@ export function mergeScripts(localScripts: Script[], incomingScripts: Script[]):
   merged: Script[];
   addedCount: number;
   updatedCount: number;
+  primaryId: string;
 } {
   const byId = new Map<string, Script>();
-  const contentSignatures = new Set<string>();
+  const contentSignatures = new Map<string, string>();
 
   localScripts.forEach((s) => {
     byId.set(s.id, s);
-    contentSignatures.add(`${s.title.trim()}::${s.content}`);
+    contentSignatures.set(`${(s.title || '').trim()}::${s.content}`, s.id);
   });
 
   let addedCount = 0;
   let updatedCount = 0;
+  let firstResolvedId = '';
 
-  incomingScripts.forEach((incoming) => {
+  incomingScripts.forEach((incoming, idx) => {
     if (!incoming || typeof incoming.content !== 'string') return;
     const normalized: Script = {
       id: incoming.id || `script-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -87,21 +90,51 @@ export function mergeScripts(localScripts: Script[], incomingScripts: Script[]):
         byId.set(normalized.id, normalized);
         updatedCount++;
       }
+      if (idx === 0) {
+        firstResolvedId = normalized.id;
+      }
       return;
     }
 
     const sig = `${normalized.title.trim()}::${normalized.content}`;
-    if (contentSignatures.has(sig)) {
+    const existingDupId = contentSignatures.get(sig);
+    if (existingDupId) {
+      const dup = byId.get(existingDupId);
+      if (dup) {
+        byId.set(existingDupId, {
+          ...dup,
+          updatedAt: Math.max(dup.updatedAt || 0, normalized.updatedAt),
+          ...(normalized.customSpeakers && !dup.customSpeakers
+            ? { customSpeakers: normalized.customSpeakers }
+            : {}),
+          ...(normalized.excludedSpeakers && !dup.excludedSpeakers
+            ? { excludedSpeakers: normalized.excludedSpeakers }
+            : {}),
+          ...(normalized.speakerColors && !dup.speakerColors
+            ? { speakerColors: normalized.speakerColors }
+            : {}),
+          ...(typeof normalized.minSpeakerCount === 'number' && typeof dup.minSpeakerCount !== 'number'
+            ? { minSpeakerCount: normalized.minSpeakerCount }
+            : {}),
+        });
+      }
+      if (idx === 0) {
+        firstResolvedId = existingDupId;
+      }
       return;
     }
 
     byId.set(normalized.id, normalized);
-    contentSignatures.add(sig);
+    contentSignatures.set(sig, normalized.id);
     addedCount++;
+    if (idx === 0) {
+      firstResolvedId = normalized.id;
+    }
   });
 
   const merged = Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  return { merged, addedCount, updatedCount };
+  const primaryId = firstResolvedId || merged[0]?.id || '';
+  return { merged, addedCount, updatedCount, primaryId };
 }
 
 /**
@@ -451,10 +484,30 @@ async function decompressBytes(input: Uint8Array): Promise<Uint8Array> {
  * 단일 대본을 압축된 URL 해시 공유 링크(#share=...)로 변환
  */
 export async function encodeScriptToShareUrl(
-  script: Pick<Script, 'title' | 'content'>,
+  script: Pick<
+    Script,
+    'title' | 'content' | 'customSpeakers' | 'excludedSpeakers' | 'speakerColors' | 'minSpeakerCount'
+  >,
   baseUrl?: string
 ): Promise<{ url: string; tooLongWarning: boolean }> {
-  const json = JSON.stringify({ t: script.title, c: script.content });
+  const compactPayload: Record<string, unknown> = {
+    t: script.title,
+    c: script.content,
+  };
+  if (Array.isArray(script.customSpeakers) && script.customSpeakers.length > 0) {
+    compactPayload.cs = script.customSpeakers;
+  }
+  if (Array.isArray(script.excludedSpeakers) && script.excludedSpeakers.length > 0) {
+    compactPayload.es = script.excludedSpeakers;
+  }
+  if (script.speakerColors && Object.keys(script.speakerColors).length > 0) {
+    compactPayload.sc = script.speakerColors;
+  }
+  if (typeof script.minSpeakerCount === 'number') {
+    compactPayload.mc = script.minSpeakerCount;
+  }
+
+  const json = JSON.stringify(compactPayload);
   const rawBytes = new TextEncoder().encode(json);
 
   let prefix = 'u.';
@@ -491,7 +544,12 @@ export async function encodeScriptToShareUrl(
  */
 export async function decodeScriptFromShareHash(
   hash: string
-): Promise<{ title: string; content: string } | null> {
+): Promise<
+  Pick<
+    Script,
+    'title' | 'content' | 'customSpeakers' | 'excludedSpeakers' | 'speakerColors' | 'minSpeakerCount'
+  > | null
+> {
   if (!hash || !hash.includes('share=')) return null;
   const match = hash.match(/share=([a-zA-Z0-9._-]+)/);
   if (!match || !match[1]) return null;
@@ -520,6 +578,18 @@ export async function decodeScriptFromShareHash(
   return {
     title: typeof parsed.t === 'string' && parsed.t.trim() ? parsed.t : '공유받은 대본',
     content: parsed.c,
+    ...(Array.isArray(parsed.cs)
+      ? { customSpeakers: parsed.cs.filter((x: unknown): x is string => typeof x === 'string') }
+      : {}),
+    ...(Array.isArray(parsed.es)
+      ? { excludedSpeakers: parsed.es.filter((x: unknown): x is string => typeof x === 'string') }
+      : {}),
+    ...(parsed.sc && typeof parsed.sc === 'object' && !Array.isArray(parsed.sc)
+      ? { speakerColors: parsed.sc as Record<string, string> }
+      : {}),
+    ...(typeof parsed.mc === 'number' && Number.isFinite(parsed.mc)
+      ? { minSpeakerCount: parsed.mc }
+      : {}),
   };
 }
 
@@ -729,10 +799,20 @@ export async function uploadFilesToCloudLibrary(
   const gistFilesPayload: Record<string, { content: string }> = {};
 
   items.forEach((item, idx) => {
-    const safeId = `${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
-    const fileKey = `script_${safeId}.json`;
     const cleanTitle = (item.title || '제목 없음').trim();
     const originalFileName = item.originalFileName || `${cleanTitle}.txt`;
+    const existingIdx = nextMetaList.findIndex(
+      (f) => f.title === cleanTitle && f.originalFileName === originalFileName
+    );
+    const existingMeta = existingIdx !== -1 ? nextMetaList[existingIdx] : null;
+    if (existingIdx !== -1) {
+      nextMetaList.splice(existingIdx, 1);
+    }
+
+    const safeId = existingMeta
+      ? existingMeta.id
+      : `${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+    const fileKey = existingMeta ? existingMeta.fileKey : `script_${safeId}.json`;
     const charCount = item.content.replace(/\s+/g, ' ').trim().length;
 
     const meta: CloudLibraryFileMeta = {

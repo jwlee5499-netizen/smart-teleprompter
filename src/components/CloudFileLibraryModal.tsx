@@ -67,13 +67,13 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
 
   const isConnected = Boolean(cloudConfig.token && cloudConfig.token.trim());
 
-  const fetchList = async (tokenToUse?: string) => {
+  const fetchList = async (tokenToUse?: string, resetGistId: boolean = false) => {
     const tk = (tokenToUse || cloudConfig.token || '').trim();
     if (!tk) return;
     setIsLoadingList(true);
     setStatusBanner(null);
     try {
-      const res = await listCloudLibraryFiles(tk, libraryGistId);
+      const res = await listCloudLibraryFiles(tk, resetGistId ? null : libraryGistId);
       setLibraryGistId(res.gistId);
       setFiles(res.files);
       setSelectedKeys((prev) => {
@@ -92,6 +92,12 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
   };
 
   useEffect(() => {
+    setLibraryGistId(null);
+    setFiles([]);
+    setSelectedKeys(new Set());
+  }, [cloudConfig.token]);
+
+  useEffect(() => {
     if (!isOpen) return;
     setStatusBanner(null);
     setSelectedKeys(new Set());
@@ -99,18 +105,6 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
       fetchList();
     }
   }, [isOpen, isConnected]);
-
-  // ESC 키로 닫기
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
 
   const filteredFiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -156,7 +150,7 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
       onUpdateCloudConfig({ token: clean, username });
       setTokenInput('');
       setStatusBanner({ type: 'success', text: `GitHub 계정(${username})에 연결되었습니다.` });
-      await fetchList(clean);
+      await fetchList(clean, true);
     } catch (err: any) {
       setStatusBanner({ type: 'error', text: err?.message || 'GitHub 연결에 실패했습니다.' });
     } finally {
@@ -315,7 +309,7 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="relative w-full max-w-3xl max-h-[88vh] bg-[#13151e] border border-gray-700/90 rounded-3xl shadow-2xl flex flex-col overflow-hidden text-gray-100"
+        className="relative w-full max-w-3xl max-h-[88vh] bg-[#13151e] border border-gray-700/90 rounded-3xl shadow-2xl flex flex-col overflow-hidden text-gray-100 break-keep"
         onClick={(e) => e.stopPropagation()}
         onDragOver={(e) => {
           if (!isConnected) return;
