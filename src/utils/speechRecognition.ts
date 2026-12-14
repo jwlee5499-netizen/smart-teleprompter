@@ -222,8 +222,28 @@ const ENGLISH_PHONETIC_MAP: Record<string, string[]> = {
   ppt: ['피피티'],
   pdf: ['피디에프'],
   ceo: ['씨이오', '시이오'],
+  cto: ['씨티오', '시티오'],
+  cfo: ['씨에프오', '시에프오'],
   pd: ['피디'],
   mc: ['엠씨', '엠시'],
+  dj: ['디제이'],
+  bj: ['비제이'],
+  cj: ['씨제이', '시제이'],
+  cf: ['씨에프', '시에프'],
+  mv: ['엠브이'],
+  ost: ['오에스티'],
+  bgm: ['비지엠'],
+  vcr: ['브이씨알', '브이시알'],
+  cg: ['씨지', '시지'],
+  qna: ['큐앤에이', '큐엔에이'],
+  pr: ['피알'],
+  hr: ['에이치알'],
+  ir: ['아이알'],
+  md: ['엠디'],
+  pm: ['피엠'],
+  po: ['피오'],
+  vip: ['브이아이피'],
+  mvp: ['엠브이피'],
   gpt: ['지피티'],
   chatgpt: ['챗지피티', '챗gpt'],
   llm: ['엘엘엠'],
@@ -321,21 +341,43 @@ export function buildPhoneticVariants(rawWord: string, cleaned: string): string[
     }
   }
 
-  // 3) 영문 약어/단어 + 선택적 한글 조사 (예: "AI가" -> "에이아이가", "KPI를" -> "케이피아이를")
-  const engLeadMatch = cleaned.match(/^([a-z]{2,8})([가-힣]*)$/);
+  // 3) 영문 약어/알파벳 + 선택적 한글/숫자 (대소문자 무관: "mc훈" -> "엠씨훈", "AI가" -> "에이아이가", "a팀" -> "에이팀", "k팝" -> "케이팝")
+  const engLeadMatch = cleaned.match(/^([a-z]{1,8})([가-힣0-9]*)$/);
   if (engLeadMatch) {
     const eng = engLeadMatch[1];
     const koSuffix = engLeadMatch[2] || '';
     const mapped = ENGLISH_PHONETIC_MAP[eng];
     if (mapped) {
       for (const m of mapped) variants.add(m + koSuffix);
-    } else if (eng.length >= 2 && eng.length <= 5 && /^[A-Z]{2,5}/.test(rawWord.replace(/^[^A-Za-z]+/, ''))) {
-      // 대문자 약어(ETF, NFT, MBTI, KTX 등)는 알파벳 한글 음가로 자동 확장
+    } else if (
+      eng.length >= 1 &&
+      eng.length <= 5 &&
+      (koSuffix.length > 0 || /^[A-Z]{2,5}/.test(rawWord.replace(/^[^A-Za-z]+/, '')))
+    ) {
+      // 한글이 붙은 영문 약어(mc훈, dj철수, a팀, k팝) 또는 대문자 약어(ETF, NFT, MBTI, KTX)는 알파벳 한글 음가로 자동 확장
       let spelled = '';
       for (let i = 0; i < eng.length; i++) {
         spelled += ENGLISH_LETTER_KOREAN[eng[i]] || '';
       }
       if (spelled) variants.add(spelled + koSuffix);
+    }
+  }
+
+  // 3-B) 한글 + 영문 약어 + 선택적 한글 (예: "김pd" -> "김피디", "이mc님" -> "이엠씨님", "팀a" -> "팀에이")
+  const koEngMatch = cleaned.match(/^([가-힣]+)([a-z]{1,5})([가-힣]*)$/);
+  if (koEngMatch) {
+    const koPrefix = koEngMatch[1];
+    const eng = koEngMatch[2];
+    const koSuffix = koEngMatch[3] || '';
+    const mapped = ENGLISH_PHONETIC_MAP[eng];
+    if (mapped) {
+      for (const m of mapped) variants.add(koPrefix + m + koSuffix);
+    } else {
+      let spelled = '';
+      for (let i = 0; i < eng.length; i++) {
+        spelled += ENGLISH_LETTER_KOREAN[eng[i]] || '';
+      }
+      if (spelled) variants.add(koPrefix + spelled + koSuffix);
     }
   }
 
@@ -2025,6 +2067,110 @@ function isTokenMatch(token: WordToken | undefined, spokenWord: string): boolean
   return false;
 }
 
+/**
+ * 현재 문장(Zone 1) 내부 전용 유연 발음 정규화:
+ * 예사소리/된소리(ㅅ/ㅆ, ㄱ/ㄲ, ㄷ/ㄸ, ㅂ/ㅃ, ㅈ/ㅉ)와 혼동 모음(ㅐ/ㅔ, ㅚ/ㅙ/ㅞ)을 통합해
+ * "엠씨훈" <-> "엠시훈", "임시훈" <-> "엠씨훈", "프롬프터" <-> "프롬프트"처럼 비슷하게 인식된 발화에도 멈추지 않고 따라갑니다.
+ */
+function normalizeKoreanLoosePhonetic(str: string): string {
+  if (!str) return '';
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xac00 && code <= 0xd7a3) {
+      const idx = code - 0xac00;
+      let cho = Math.floor(idx / 588);
+      let jung = Math.floor((idx % 588) / 28);
+      const jong = idx % 28;
+      // 된소리 -> 예사소리 (ㄲ->ㄱ, ㄸ->ㄷ, ㅃ->ㅂ, ㅆ->ㅅ, ㅉ->ㅈ)
+      if (cho === 1) cho = 0;
+      else if (cho === 4) cho = 3;
+      else if (cho === 8) cho = 7;
+      else if (cho === 10) cho = 9;
+      else if (cho === 13) cho = 12;
+      // 혼동 모음 통합 (애->에, 얘->예, ㅙ/ㅚ->ㅞ)
+      if (jung === 1) jung = 5;
+      else if (jung === 3) jung = 7;
+      else if (jung === 10 || jung === 11) jung = 15;
+      out += String.fromCharCode(0xac00 + (cho * 21 + jung) * 28 + jong);
+    } else {
+      out += str[i];
+    }
+  }
+  return out;
+}
+
+function getKoreanChoseong(ch: string): number {
+  const code = ch.charCodeAt(0);
+  if (code < 0xac00 || code > 0xd7a3) return -1;
+  return Math.floor((code - 0xac00) / 588);
+}
+
+/**
+ * 현재 문장(Zone 1) 근거리 전용 유연 발음 매칭:
+ * 문장 밖(Zone 2/3/4)에서는 절대 쓰지 않으며, 현재 읽고 있는 문장 안에서 STT가 1음절 정도 다르게 인식해도
+ * 스크롤이 멈추지 않도록 부드럽게 통과시켜 줍니다.
+ */
+export function isSoftCurrentSentenceWordMatch(scriptWord: string, spokenWord: string): boolean {
+  if (!scriptWord || !spokenWord) return false;
+  if (isKoreanWordSimilar(scriptWord, spokenWord)) return true;
+
+  const a = normalizeKoreanLoosePhonetic(scriptWord.replace(/^콘/, '컨'));
+  const b = normalizeKoreanLoosePhonetic(spokenWord.replace(/^콘/, '컨'));
+  if (a === b) return true;
+
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  if (minLen < 2 || maxLen - minLen > 2) return false;
+
+  // 3글자 이상 동일 길이: 첫 글자 초성이 같고 최대 1음절만 다른 경우 ("엠씨훈" <-> "임시훈", "프롬프터" <-> "프롬프트")
+  if (a.length === b.length && a.length >= 3) {
+    const c0a = getKoreanChoseong(a[0]);
+    const c0b = getKoreanChoseong(b[0]);
+    if (c0a !== -1 && c0a === c0b) {
+      let diff = 0;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) diff++;
+      }
+      if (diff <= 1) return true;
+    }
+  }
+
+  // 3글자 이상 길이 1~2 차이: 앞 2음절이 동일하고 어간이 겹치는 활용형/오인식 ("함께하는" <-> "함께한", "진행하겠습니다" <-> "진행할게요")
+  if (minLen >= 3 && a.slice(0, 2) === b.slice(0, 2)) {
+    return true;
+  }
+
+  // 2글자 고유명사/단어에서 두 글자 초성이 모두 같고 최소 1음절이 일치하는 경우 ("엠시" <-> "엠씨", "훈님" <-> "훈임")
+  if (a.length === 2 && b.length === 2) {
+    const c0a = getKoreanChoseong(a[0]);
+    const c0b = getKoreanChoseong(b[0]);
+    const c1a = getKoreanChoseong(a[1]);
+    const c1b = getKoreanChoseong(b[1]);
+    if (c0a !== -1 && c0a === c0b && c1a !== -1 && c1a === c1b && (a[0] === b[0] || a[1] === b[1])) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isSoftTokenMatch(token: WordToken | undefined, spokenWord: string): boolean {
+  if (!token || !spokenWord) return false;
+  if (isTokenMatch(token, spokenWord)) return true;
+  if (token.cleanWord && isSoftCurrentSentenceWordMatch(token.cleanWord, spokenWord)) {
+    return true;
+  }
+  if (token.phoneticWords) {
+    for (let i = 0; i < token.phoneticWords.length; i++) {
+      if (isSoftCurrentSentenceWordMatch(token.phoneticWords[i], spokenWord)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isStrictTokenMatch(token: WordToken | undefined, spokenWord: string): boolean {
   if (!token || !spokenWord) return false;
   if (token.cleanWord && isStrictCrossSentenceWordMatch(token.cleanWord, spokenWord)) {
@@ -2084,9 +2230,9 @@ function findSpacelessSyllableMatch(
   for (let i = rangeStart; i <= rangeEnd; i++) {
     const tok = tokens[i];
     if (!tok || isSkippableToken(tok)) continue;
-    // 숫자/영문 약어 토큰은 한글 발음 우선 사용 (예: "AI" -> "에이아이", "2026년" -> "이천이십육년")
+    // 숫자/영문 약어 포함 토큰은 한글 발음 우선 사용 (예: "mc훈" -> "엠씨훈", "AI" -> "에이아이", "김pd" -> "김피디")
     const primary =
-      tok.phoneticWords && tok.phoneticWords.length > 0 && /^[\da-z]/.test(tok.cleanWord)
+      tok.phoneticWords && tok.phoneticWords.length > 0 && /[\da-z]/.test(tok.cleanWord)
         ? tok.phoneticWords[0]
         : tok.cleanWord;
     if (!primary) continue;
@@ -2344,7 +2490,7 @@ export function findMatchingTokenIndex(
     }
   }
 
-  // 1-C) Zone 1 근거리 공백 무시 음절 일치 (최소 2개 토큰, 전방 +6 발화 어절 이내로 제한하여 문장 끝 점프 방지)
+  // 1-C) Zone 1 근거리 공백 무시 음절 일치 (전방 +6 발화 어절 이내; 영문+한글 'mc훈' <-> '엠씨 훈' 단일 토큰 결합도 허용)
   let zone1SyllableEnd = startIdx;
   let zone1SyllableSteps = 0;
   for (let i = startIdx; i <= zone1End; i++) {
@@ -2367,15 +2513,31 @@ export function findMatchingTokenIndex(
     return zone1MultiTokSyllable;
   }
 
-  // 1-D) Zone 1 내 단일 단어 근거리 일치 (최신 2어절만 사용 + 전방 최대 3 발화 어절 이내로 엄격 제한!)
+  // 1-D) Zone 1 내 단일 단어 근거리 일치
+  // 평소에는 전방 +4 발화 어절, 직전 어절 오인식으로 미매칭 발생 시(missedStreak >= 1) 현재 문장 내 +8 발화 어절까지 자동 확장하여 멈춤 방지!
+  const localLookaheadBudget = missedStreak >= 1 ? 8 : 4;
   let localWindowEnd = startIdx;
   let localSpokenSteps = 0;
   for (let i = startIdx; i <= zone1End; i++) {
     localWindowEnd = i;
     if (i > startIdx && !isSkippableToken(tokens[i])) {
       localSpokenSteps++;
-      if (localSpokenSteps >= 3) break;
+      if (localSpokenSteps >= localLookaheadBudget) break;
     }
+  }
+
+  // 1-C2) 근거리 단일 토큰 공백 무시 일치 ("mc훈" <-> "엠씨 훈", "함께하는" <-> "함께 하는")
+  const zone1SingleTokSyllable = findSpacelessSyllableMatch(
+    spokenWords.slice(-2),
+    tokens,
+    startIdx,
+    localWindowEnd,
+    3,
+    1,
+    false
+  );
+  if (zone1SingleTokSyllable !== null) {
+    return zone1SingleTokSyllable;
   }
 
   const latestTwoSpoken = spokenWords.slice(-2);
@@ -2396,7 +2558,9 @@ export function findMatchingTokenIndex(
     }
   }
 
-  // 1-E) Zone 1 근거리 띄어쓰기 단일 단어 결합 ("인공지능" <-> "인공 지능", localWindowEnd 이내)
+  // 1-E) Zone 1 근거리 띄어쓰기 양방향 결합:
+  //   (1) 대본 2토큰 결합 <-> 발화 1어절 ("MC" + "훈" <-> "엠씨훈", "인공" + "지능" <-> "인공지능")
+  //   (2) 발화 2어절 결합 <-> 대본 1토큰 ("엠씨" + "훈" <-> "mc훈", "함께" + "하는" <-> "함께하는")
   for (let s = latestTwoSpoken.length - 1; s >= 0; s--) {
     const spWord = latestTwoSpoken[s];
     if (spWord.length < 3) continue;
@@ -2405,10 +2569,46 @@ export function findMatchingTokenIndex(
       if (isSkippableToken(tokens[i])) continue;
       const j = getNextSpokenIndex(tokens, i + 1);
       if (j <= localWindowEnd) {
-        const combined = tokens[i].cleanWord + tokens[j].cleanWord;
-        if (combined === spWord || isKoreanWordSimilar(combined, spWord)) {
+        const p1 = tokens[i].phoneticWords?.[0] || tokens[i].cleanWord;
+        const p2 = tokens[j].phoneticWords?.[0] || tokens[j].cleanWord;
+        const combinedRaw = tokens[i].cleanWord + tokens[j].cleanWord;
+        const combinedPhon = p1 + p2;
+        if (
+          combinedRaw === spWord ||
+          isKoreanWordSimilar(combinedRaw, spWord) ||
+          combinedPhon === spWord ||
+          isKoreanWordSimilar(combinedPhon, spWord)
+        ) {
           return j;
         }
+      }
+    }
+  }
+
+  if (spokenWords.length >= 2) {
+    const joinedLastTwo = spokenWords[spokenWords.length - 2] + spokenWords[spokenWords.length - 1];
+    if (joinedLastTwo.length >= 3) {
+      for (let i = startIdx; i <= localWindowEnd; i++) {
+        if (isSkippableToken(tokens[i])) continue;
+        if (isSoftTokenMatch(tokens[i], joinedLastTwo)) {
+          return i;
+        }
+      }
+    }
+  }
+
+  // 1-F) Zone 1 근거리 유연 발음 매칭 (현재 문장 안에서 1음절 오인식·된소리·비슷한 발음도 멈추지 않고 전진)
+  for (let s = latestTwoSpoken.length - 1; s >= 0; s--) {
+    const spWord = latestTwoSpoken[s];
+    if (spWord.length < 2 || KOREAN_STOPWORDS.has(spWord)) continue;
+    if (s === 0 && latestTwoSpoken.length === 2 && isWordInCurrentAlreadyRead(spWord)) {
+      continue;
+    }
+
+    for (let i = startIdx; i <= localWindowEnd; i++) {
+      if (isSkippableToken(tokens[i])) continue;
+      if (isSoftTokenMatch(tokens[i], spWord)) {
+        return i;
       }
     }
   }
@@ -2504,8 +2704,9 @@ export function findMatchingTokenIndex(
       }
     }
 
-    // 2-B, 2-C, 2-D는 현재 문장이 거의 끝났을 때(남은 어절 2개 이하!)만 허용 — 문장 읽는 도중 다음 문장 점프 원천 차단!
-    if (remainingSpokenInCurrent <= 2) {
+    // 2-B, 2-C, 2-D: 현재 문장이 거의 끝났거나(남은 어절 2개 이하) 직전 문장 끝이 오인식되어 2회 이상 미매칭(missedStreak >= 2)일 때
+    // 바로 다음 문장의 앞부분(첫 5 발화 어절)으로 안전하게 진입 허용 (2~3문장 원거리 점프는 여전히 완전 차단!)
+    if (remainingSpokenInCurrent <= 2 || missedStreak >= 2) {
       // 2-B) 다음 문장 앞부분(첫 5 발화 어절 이내)에서 최신 2어절 엄격 연속 일치
       if (spokenWords.length >= 2) {
         const w1 = spokenWords[spokenWords.length - 2];
@@ -2528,8 +2729,14 @@ export function findMatchingTokenIndex(
               return j;
             }
             if (j <= nextSentenceHeadEnd) {
+              const p1 = tokens[i].phoneticWords?.[0] || tokens[i].cleanWord;
+              const p2 = tokens[j].phoneticWords?.[0] || tokens[j].cleanWord;
               const combinedW1 = tokens[i].cleanWord + tokens[j].cleanWord;
-              if (isStrictCrossSentenceWordMatch(combinedW1, w1)) {
+              const combinedP1 = p1 + p2;
+              if (
+                isStrictCrossSentenceWordMatch(combinedW1, w1) ||
+                isStrictCrossSentenceWordMatch(combinedP1, w1)
+              ) {
                 const k = getNextSpokenIndex(tokens, j + 1);
                 if (k <= nextSentenceHeadEnd && isStrictTokenMatch(tokens[k], w2)) {
                   return k;
@@ -2540,14 +2747,14 @@ export function findMatchingTokenIndex(
         }
       }
 
-      // 2-C) 다음 문장 앞부분(첫 5 발화 어절 이내)에서 공백 무시 6음절+ & 2토큰+ 정확 일치
-      if (remainingSpokenInCurrent <= 1) {
+      // 2-C) 다음 문장 앞부분(첫 5 발화 어절 이내)에서 공백 무시 5음절+ & 2토큰+ 정확 일치 (mc훈/엠씨훈 포함)
+      if (remainingSpokenInCurrent <= 1 || missedStreak >= 2) {
         const zone2SyllableHit = findSpacelessSyllableMatch(
-          spokenWords.slice(-2),
+          spokenWords.slice(-3),
           tokens,
           nextSentenceStart,
           nextSentenceHeadEnd,
-          6,
+          5,
           2,
           false
         );
@@ -2557,7 +2764,7 @@ export function findMatchingTokenIndex(
       }
 
       // 2-D) 현재 문장 마지막 어절까지 완전히 읽은 상태(remainingSpokenInCurrent === 0)에서만
-      //      다음 문장의 첫 번째 발화 어절 엄격 단일 일치 허용
+      //      다음 문장의 첫 번째 발화 어절 엄격 단일 일치 (또는 2어절 결합 '엠씨 훈' -> 'mc훈') 허용
       const nextSentenceFirstSpoken = getNextSpokenIndex(tokens, nextSentenceStart);
       if (
         remainingSpokenInCurrent === 0 &&
@@ -2568,6 +2775,12 @@ export function findMatchingTokenIndex(
       ) {
         if (isStrictTokenMatch(tokens[nextSentenceFirstSpoken], newestSpokenWord)) {
           return nextSentenceFirstSpoken;
+        }
+        if (spokenWords.length >= 2) {
+          const joinedLastTwo = spokenWords[spokenWords.length - 2] + newestSpokenWord;
+          if (isStrictTokenMatch(tokens[nextSentenceFirstSpoken], joinedLastTwo)) {
+            return nextSentenceFirstSpoken;
+          }
         }
       }
     }

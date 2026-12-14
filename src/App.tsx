@@ -473,9 +473,9 @@ export function App() {
         let effectiveMissedStreak = missedMatchStreakRef.current;
         if (lastMatchWallTimeRef.current > 0) {
           const sinceLastMatch = now - lastMatchWallTimeRef.current;
-          if (sinceLastMatch < 1500) {
+          if (sinceLastMatch < 950) {
             effectiveMissedStreak = Math.min(effectiveMissedStreak, 1);
-          } else if (sinceLastMatch < 2800) {
+          } else if (sinceLastMatch < 2600) {
             effectiveMissedStreak = Math.min(effectiveMissedStreak, 3);
           }
         }
@@ -571,8 +571,8 @@ export function App() {
             speechMatchHandlerRef.current(matchIdx);
           }
         } else {
-          // 50ms 단위로 들어오는 부분 음절 interim마다 카운트가 폭증하지 않도록 650ms 간격(또는 문장 확정 시)으로만 누적
-          if (isFinal || now - lastMissIncrementTimeRef.current >= 650) {
+          // 50ms 단위로 들어오는 부분 음절 interim마다 카운트가 폭증하지 않도록 450ms 간격(또는 문장 확정 시)으로만 누적
+          if (isFinal || now - lastMissIncrementTimeRef.current >= 450) {
             missedMatchStreakRef.current = Math.min(20, missedMatchStreakRef.current + 1);
             lastMissIncrementTimeRef.current = now;
           }
