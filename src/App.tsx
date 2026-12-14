@@ -500,11 +500,15 @@ export function App() {
           const targetSent = tokens[matchIdx]?.sentenceIndex ?? baseSent;
 
           let spokenSentDelta = 0;
+          let skippedIntermediateSpokenTokens = 0;
           if (targetSent > baseSent) {
             let lastCountedSent = baseSent;
             for (let k = curSpokenIdx + 1; k <= matchIdx; k++) {
               const tok = tokens[k];
               if (!tok || isSkippableToken(tok)) continue;
+              if (tok.sentenceIndex > baseSent && tok.sentenceIndex < targetSent) {
+                skippedIntermediateSpokenTokens++;
+              }
               if (tok.sentenceIndex > lastCountedSent) {
                 spokenSentDelta++;
                 lastCountedSent = tok.sentenceIndex;
@@ -512,21 +516,32 @@ export function App() {
             }
           }
 
-          // [안전장치 A: 850ms 문장 전환 최소 체류 락 (Cross-Sentence Cascade Lock)]
-          // 새 문장에 막 진입한 직후 850ms 이내에는 연속된 interim 패킷이 S1 -> S2 -> S3로
-          // 연쇄 점프하지 못하도록 다음 문장 이동을 차단합니다.
+          // 현재 문장의 발화 어절 수 계산 (1~2어절 짧은 인사 문장 "안녕하세요! 반갑습니다."는 850ms 잠금 없이 즉시 흐름 유지)
+          let baseSentenceSpokenCount = 0;
+          for (let k = curSpokenIdx; k >= 0 && tokens[k]?.sentenceIndex === baseSent; k--) {
+            if (!isSkippableToken(tokens[k])) baseSentenceSpokenCount++;
+          }
+          for (let k = curSpokenIdx + 1; k < tokens.length && tokens[k]?.sentenceIndex === baseSent; k++) {
+            if (!isSkippableToken(tokens[k])) baseSentenceSpokenCount++;
+          }
+          const requiredDwellMs =
+            baseSentenceSpokenCount <= 2 ? 0 : baseSentenceSpokenCount <= 4 ? 300 : 750;
+
+          // [안전장치 A: 문장 길이 비례 체류 락 (Adaptive Cross-Sentence Cascade Lock)]
+          // 긴 문장 진입 직후 연쇄 점프는 750ms로 차단하되, "안녕하세요! 반갑습니다." 같은 1~2어절 문장은 막지 않습니다.
           if (
             spokenSentDelta >= 1 &&
+            requiredDwellMs > 0 &&
             lastSentenceAdvanceTimeRef.current > 0 &&
-            now - lastSentenceAdvanceTimeRef.current < 850
+            now - lastSentenceAdvanceTimeRef.current < requiredDwellMs
           ) {
             return;
           }
 
           // [안전장치 B: 2문장 이상 원거리 점프 2단계 전진 확정 (2-Step Far-Jump Confirmation)]
-          // 설령 2.8초 이상 매칭이 멈춘 뒤 2~3문장 아래에서 4어절이 일치했더라도 즉시 스크롤하지 않고,
-          // 같은 목표 문장 구간에서 한 번 더 앞으로 전진하는 후속 발화가 확인될 때만 재동기화합니다!
-          if (spokenSentDelta >= 2) {
+          // 단, 중간에 끼인 문장이 "반갑습니다." 같은 1~2어절 짧은 브릿지 문장(skippedIntermediateSpokenTokens < 3)인 경우는
+          // 정상 연속 발화로 통과시키고, 실제 문장(3어절 이상)을 통째로 건너뛸 때만 2단계 전진 확정을 요구합니다!
+          if (spokenSentDelta >= 2 && skippedIntermediateSpokenTokens >= 3) {
             const pending = pendingFarJumpRef.current;
             const isConfirmedBySecondStep =
               pending !== null &&

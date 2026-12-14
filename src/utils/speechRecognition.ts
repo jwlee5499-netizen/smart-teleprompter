@@ -518,10 +518,11 @@ export function normalizeKoreanPhonetic(str: string): string {
       const cho = Math.floor(idx / 588);
       let jung = Math.floor((idx % 588) / 28);
       const jong = idx % 28;
-      // 애(1)->에(5), 얘(3)->예(7), ㅙ(10)/ㅚ(11)->ㅞ(15)
+      // 애(1)->에(5), 얘(3)->예(7), ㅙ(10)/ㅚ(11)->ㅞ(15), ㅢ(19)->ㅣ(20) (무늬->무니, 희->히)
       if (jung === 1) jung = 5;
       else if (jung === 3) jung = 7;
       else if (jung === 10 || jung === 11) jung = 15;
+      else if (jung === 19) jung = 20;
       out += String.fromCharCode(0xac00 + (cho * 21 + jung) * 28 + jong);
     } else {
       out += str[i];
@@ -644,6 +645,55 @@ const KOREAN_ENDINGS_3CHAR = new Set(
  * - 동일한 어간(최소 2글자 이상) + 한국어 조사/어미 1~2글자 변화만 제한적으로 허용
  * - ★ 어간이 다른데 어미("~합니다", "~습니다")만 겹치는 가짜 유사 매칭(syllableSimilarity)은 완전히 제거!
  */
+/**
+ * 한국어 연음(Liaison) 발음 키 생성:
+ * 받침 뒤에 무음 초성 'ㅇ'이 이어질 때 연음으로 통합하여
+ * "정무늬" <-> "정문이", "빵무늬로" <-> "빵문이로", "정무늬입니다" <-> "정문이입니다", "한국어" <-> "한구거"를
+ * 정확히 동일한 발음으로 인식합니다.
+ */
+const CHO_JAMO = [
+  'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ',
+  'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
+];
+const JONG_JAMO = [
+  '', 'ㄱ', 'ㄲ', 'ㄱㅅ', 'ㄴ', 'ㄴㅈ', 'ㄴㅎ', 'ㄷ', 'ㄹ', 'ㄹㄱ',
+  'ㄹㅁ', 'ㄹㅂ', 'ㄹㅅ', 'ㄹㅌ', 'ㄹㅍ', 'ㄹㅎ', 'ㅁ', 'ㅂ', 'ㅂㅅ', 'ㅅ',
+  'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
+];
+
+export function toKoreanPronunciationKey(str: string): string {
+  if (!str) return '';
+  let out = '';
+  let prevHadCoda = false;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xac00 && code <= 0xd7a3) {
+      const idx = code - 0xac00;
+      const cho = Math.floor(idx / 588);
+      let jung = Math.floor((idx % 588) / 28);
+      const jong = idx % 28;
+      if (jung === 1) jung = 5;
+      else if (jung === 3) jung = 7;
+      else if (jung === 10 || jung === 11) jung = 15;
+      else if (jung === 19) jung = 20;
+      if (!(cho === 11 && prevHadCoda)) {
+        out += CHO_JAMO[cho];
+      }
+      out += String.fromCharCode(0x314f + jung);
+      if (jong !== 0) {
+        out += JONG_JAMO[jong];
+        prevHadCoda = true;
+      } else {
+        prevHadCoda = false;
+      }
+    } else {
+      out += str[i];
+      prevHadCoda = false;
+    }
+  }
+  return out;
+}
+
 export function isKoreanWordSimilar(scriptWord: string, spokenWord: string): boolean {
   if (!scriptWord || !spokenWord) return false;
   if (scriptWord === spokenWord) return true;
@@ -651,6 +701,9 @@ export function isKoreanWordSimilar(scriptWord: string, spokenWord: string): boo
   const normScript = normalizeKoreanPhonetic(scriptWord.replace(/^콘/, '컨'));
   const normSpoken = normalizeKoreanPhonetic(spokenWord.replace(/^콘/, '컨'));
   if (normScript === normSpoken) return true;
+  if (normScript.length >= 2 && normSpoken.length >= 2 && toKoreanPronunciationKey(normScript) === toKoreanPronunciationKey(normSpoken)) {
+    return true;
+  }
 
   const minLen = Math.min(normScript.length, normSpoken.length);
   const maxLen = Math.max(normScript.length, normSpoken.length);
@@ -738,6 +791,9 @@ export function isStrictCrossSentenceWordMatch(scriptWord: string, spokenWord: s
   const normScript = normalizeKoreanPhonetic(scriptWord.replace(/^콘/, '컨'));
   const normSpoken = normalizeKoreanPhonetic(spokenWord.replace(/^콘/, '컨'));
   if (normScript === normSpoken) return true;
+  if (normScript.length >= 2 && normSpoken.length >= 2 && toKoreanPronunciationKey(normScript) === toKoreanPronunciationKey(normSpoken)) {
+    return true;
+  }
 
   if (NUMBER_TO_KOREAN[scriptWord]?.includes(spokenWord) || NUMBER_TO_KOREAN[spokenWord]?.includes(scriptWord)) {
     return true;
@@ -2652,9 +2708,13 @@ export function findMatchingTokenIndex(
   };
 
   // 다음 실제 발화 문장(Zone 2)의 경계 계산 (괄호 지문 및 인트로/바디/인써트/자막 줄은 모두 건너뜀!)
+  // ★ 짧은 1~2어절 인사/감탄 문장(예: "반갑습니다.")이 바로 아래에 있는 경우,
+  //    화자가 한 호흡에 "안녕하세요 반갑습니다 웹소설 작가..."로 이어 말할 때도 막히지 않도록
+  //    현재 문장이 끝난 상태(remainingSpokenInCurrent === 0)에서는 짧은 브릿지 문장 다음 문장 앞부분까지 Zone 2에 포함합니다!
   let nextSentenceStart = -1;
   let nextSentenceEnd = -1;
   let nextSentenceIdx = -1;
+  let nextSentenceSpokenCount = 0;
   for (let i = currentSentenceEnd + 1; i < tokens.length; i++) {
     if (tokens[i].sentenceIndex > currentSentenceIdx) {
       if (nextSentenceIdx === -1) {
@@ -2662,18 +2722,46 @@ export function findMatchingTokenIndex(
         nextSentenceIdx = tokens[i].sentenceIndex;
         nextSentenceStart = i;
         nextSentenceEnd = i;
+        nextSentenceSpokenCount = 1;
       } else if (tokens[i].sentenceIndex === nextSentenceIdx) {
         nextSentenceEnd = i;
+        if (!isSkippableToken(tokens[i])) nextSentenceSpokenCount++;
       } else {
         break;
       }
     }
   }
 
+  // 짧은 1~2어절 브릿지 문장(예: "반갑습니다.") 확장: 바로 다음 문장 앞부분까지 Zone 2 범위에 자연스럽게 연결
+  if (remainingSpokenInCurrent === 0 && nextSentenceStart !== -1 && nextSentenceSpokenCount <= 2) {
+    let bridgeSentIdx = -1;
+    let bridgeSpokenAdded = 0;
+    for (let i = nextSentenceEnd + 1; i < tokens.length; i++) {
+      if (tokens[i].sentenceIndex > nextSentenceIdx) {
+        if (bridgeSentIdx === -1) {
+          if (isSkippableToken(tokens[i])) continue;
+          bridgeSentIdx = tokens[i].sentenceIndex;
+          nextSentenceEnd = i;
+          bridgeSpokenAdded = 1;
+        } else if (tokens[i].sentenceIndex === bridgeSentIdx) {
+          nextSentenceEnd = i;
+          if (!isSkippableToken(tokens[i])) {
+            bridgeSpokenAdded++;
+            if (bridgeSpokenAdded >= 5) break;
+          }
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
   // =========================================================================
   // [1단계: Zone 1 - 현재 읽고 있는 문장 절대 최우선 매칭]
-  // ★ 현재 문장 안에서 일치하는 단어가 있으면 절대 아래 문장(Zone 2/3/4)을 쳐다보지 않습니다!
+  // ★ 현재 문장에 아직 읽지 않은 어절이 남아 있을 때만(remainingSpokenInCurrent > 0) 실행합니다!
+  //   (1어절 문장 "안녕하세요!"처럼 이미 끝난 문장에서는 Zone 1이 0번을 다시 반환해 Zone 2를 막는 버그를 원천 차단!)
   // =========================================================================
+  if (remainingSpokenInCurrent > 0) {
 
   // 1-A) Zone 1 내 3어절 연속 일치 (최신 끝부분부터 탐색하되, 가장 가까운 앞쪽 토큰 우선)
   if (spokenWords.length >= 3) {
@@ -2883,6 +2971,7 @@ export function findMatchingTokenIndex(
       return lastMatchedTok;
     }
   }
+  } // end if (remainingSpokenInCurrent > 0)
 
   // =========================================================================
   // [현재 문장 잔여 보호 쉴드 (Already-Read Hold Shield)]
@@ -3106,6 +3195,10 @@ export function findMatchingTokenIndex(
   //   엄격한 4어절 연속 일치 또는 11음절(4토큰 이상) 정확 일치로 재동기화 후보를 반환합니다.
   // =========================================================================
   if (missedStreak < 4) {
+    // 대본 맨 첫 어절이 1어절 문장("안녕하세요!")인 경우 첫 발화 시작 감지용 폴백
+    if (startIdx === 0 && remainingSpokenInCurrent === 0 && isTokenMatch(tokens[0], newestSpokenWord)) {
+      return 0;
+    }
     return null;
   }
 
