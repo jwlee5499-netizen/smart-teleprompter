@@ -106,12 +106,12 @@ const LiveSpeechHud: React.FC<{ active: boolean }> = React.memo(({ active }) => 
 
   return (
     <div
-      className="hidden md:flex items-center gap-2 px-3 py-1 rounded-lg bg-[#0d0f17]/95 border border-gray-800 text-[11px] text-gray-300 max-w-[340px]"
+      className="hidden md:flex items-center gap-2.5 px-4 py-2 rounded-xl bg-[#0d0f17]/95 border border-gray-800 text-sm text-gray-200 max-w-[380px]"
       title="마이크가 실시간으로 인식 중인 텍스트와 대본 매칭 상태입니다"
     >
-      <span className={`w-2 h-2 rounded-full flex-shrink-0 ${statusDotClass}`} />
-      <span className="text-[10px] font-semibold text-gray-400 flex-shrink-0">{statusText}</span>
-      <span className="truncate font-mono text-gray-200">
+      <span className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${statusDotClass}`} />
+      <span className="text-xs font-bold text-gray-400 flex-shrink-0">{statusText}</span>
+      <span className="truncate font-mono text-gray-100">
         {snap.text ? `"${snap.text}"` : '말씀하시면 인식 텍스트가 표시됩니다'}
       </span>
     </div>
@@ -247,37 +247,37 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
             <div className="flex items-center gap-3">
               <button
                 onClick={onBackToEdit}
-                className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#1c1d24] hover:bg-gray-700 text-sm font-medium text-white border border-gray-700 transition-colors shadow"
+                className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#1c1d24] hover:bg-gray-700 text-base font-bold text-white border border-gray-700 transition-colors shadow"
               >
-                <Edit3 className="w-4 h-4" />
-                <span>대본 편집</span>
+                <Edit3 className="w-5 h-5" />
+                <span>대본으로</span>
               </button>
 
               {settings.showTimer && (
-                <div className="px-3 py-1.5 rounded-lg bg-[#0d0e12]/95 border border-gray-800 text-sm font-mono text-emerald-400 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                <div className="px-4 py-2.5 rounded-xl bg-[#0d0e12]/95 border border-gray-800 text-base font-mono font-bold text-emerald-400 flex items-center gap-2">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
                   <span>{formatTime(elapsedSeconds)}</span>
                 </div>
               )}
 
               {settings.showProgressBar && (
-                <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0d0e12]/95 border border-gray-800 text-xs font-mono text-gray-300">
+                <div className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0d0e12]/95 border border-gray-800 text-sm font-mono font-bold text-gray-300">
                   <span>진행률</span>
-                  <span className="text-blue-400 font-bold">{Math.round(progressPercent)}%</span>
+                  <span className="text-blue-400 font-extrabold text-base">{Math.round(progressPercent)}%</span>
                 </div>
               )}
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-3">
               {/* 음성 인식 상태 & 실시간 인식 미니바 & 마이크 볼륨 레벨 게이지 */}
               {settings.voiceTracking ? (
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2.5">
                   {showLiveSpeechHud && <LiveSpeechHud active={isListening && settings.voiceTracking} />}
                   <button
                     type="button"
                     onClick={() => setShowLiveSpeechHud((v) => !v)}
                     title={showLiveSpeechHud ? '실시간 음성인식 미니바 숨기기' : '실시간 음성인식 미니바 표시'}
-                    className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold border transition-colors ${
                       isListening
                         ? hasSpokenStarted
                           ? 'bg-[#0a261c]/95 border-emerald-500/70 text-emerald-200 hover:bg-[#0e3426]'
@@ -286,7 +286,7 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
                     }`}
                   >
                     <Mic
-                      className={`w-3.5 h-3.5 ${
+                      className={`w-4 h-4 ${
                         isListening
                           ? hasSpokenStarted
                             ? 'text-emerald-400'
@@ -307,7 +307,7 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
                   </button>
                 </div>
               ) : (
-                <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181920]/95 border border-gray-700 text-gray-400">
+                <div className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold bg-[#181920]/95 border border-gray-700 text-gray-300">
                   <span>수동 속도 스크롤 모드</span>
                 </div>
               )}
@@ -315,10 +315,10 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
               {/* 전체화면 */}
               <button
                 onClick={toggleFullscreen}
-                className="p-2 rounded-lg bg-[#1c1d24] hover:bg-gray-700 text-white border border-gray-700 transition-colors"
+                className="p-2.5 rounded-xl bg-[#1c1d24] hover:bg-gray-700 text-white border border-gray-700 transition-colors"
                 title="전체화면"
               >
-                {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
+                {isFullscreen ? <Minimize className="w-5 h-5" /> : <Maximize className="w-5 h-5" />}
               </button>
             </div>
           </div>
@@ -350,18 +350,18 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
           isVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4 hover:opacity-100 hover:translate-y-0'
         }`}
       >
-        <div className="bg-[#14151c]/95 border border-gray-700/80 px-5 py-3 rounded-2xl shadow-2xl flex items-center gap-4 text-white">
+        <div className="bg-[#14151c]/95 border border-gray-700/80 px-6 py-3.5 rounded-2xl shadow-2xl flex items-center gap-4 text-white">
           {/* 음성 추적 토글 버튼 */}
           <button
             onClick={onToggleVoiceTracking}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl font-medium text-xs transition-all ${
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all whitespace-nowrap ${
               settings.voiceTracking
                 ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30'
-                : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                : 'bg-gray-800 text-gray-200 hover:bg-gray-700'
             }`}
             title="강사가 처음 말할 때부터 읽는 속도에 맞춰 스크롤합니다"
           >
-            {settings.voiceTracking ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+            {settings.voiceTracking ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
             <span>음성 동조 {settings.voiceTracking ? 'ON' : 'OFF'}</span>
           </button>
 
@@ -414,45 +414,45 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
           <div className="w-px h-6 bg-gray-700"></div>
 
           {/* 속도 조절 */}
-          <div className="flex items-center gap-1.5 bg-gray-800/80 rounded-xl px-2.5 py-1 border border-gray-700/60">
-            <span className="text-xs text-gray-400">속도</span>
-            <span className="font-mono text-sm font-semibold text-white w-6 text-center">{settings.scrollSpeed}</span>
+          <div className="flex items-center gap-2 bg-gray-800/80 rounded-xl px-3.5 py-1.5 border border-gray-700/60">
+            <span className="text-sm font-bold text-gray-300">속도</span>
+            <span className="font-mono text-base font-bold text-white w-7 text-center">{settings.scrollSpeed}</span>
             <div className="flex flex-col">
               <button
                 onClick={() => changeSpeed(5)}
                 className="hover:text-blue-400 transition-colors"
                 title="속도 증가 (아래 화살표 ↓)"
               >
-                <ChevronUp className="w-3.5 h-3.5" />
+                <ChevronUp className="w-4 h-4" />
               </button>
               <button
                 onClick={() => changeSpeed(-5)}
                 className="hover:text-blue-400 transition-colors"
                 title="속도 감소 (위 화살표 ↑)"
               >
-                <ChevronDown className="w-3.5 h-3.5" />
+                <ChevronDown className="w-4 h-4" />
               </button>
             </div>
           </div>
 
           {/* 폰트 크기 빠른 조절 */}
-          <div className="flex items-center gap-1.5 bg-gray-800/80 rounded-xl px-2.5 py-1 border border-gray-700/60">
-            <span className="text-xs text-gray-400">폰트</span>
-            <span className="font-mono text-xs font-semibold text-white w-9 text-center">{settings.fontSize}</span>
+          <div className="flex items-center gap-2 bg-gray-800/80 rounded-xl px-3.5 py-1.5 border border-gray-700/60">
+            <span className="text-sm font-bold text-gray-300">폰트</span>
+            <span className="font-mono text-base font-bold text-white w-10 text-center">{settings.fontSize}</span>
             <div className="flex flex-col">
               <button
                 onClick={() => onUpdateSettings({ fontSize: Math.min(160, settings.fontSize + 4) })}
                 className="hover:text-blue-400 transition-colors"
                 title="글자 크기 확대"
               >
-                <ChevronUp className="w-3.5 h-3.5" />
+                <ChevronUp className="w-4 h-4" />
               </button>
               <button
                 onClick={() => onUpdateSettings({ fontSize: Math.max(24, settings.fontSize - 4) })}
                 className="hover:text-blue-400 transition-colors"
                 title="글자 크기 축소"
               >
-                <ChevronDown className="w-3.5 h-3.5" />
+                <ChevronDown className="w-4 h-4" />
               </button>
             </div>
           </div>

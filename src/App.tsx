@@ -108,6 +108,7 @@ export function App() {
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [progressPercent, setProgressPercent] = useState<number>(0);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [editorStage, setEditorStage] = useState<'home' | 'ready'>('home');
 
   // 4. 클라우드 동기화 · 백업 · 공유 상태
   const [cloudConfig, setCloudConfig] = useState<CloudSyncConfig>(() => loadCloudSyncConfig());
@@ -283,6 +284,7 @@ export function App() {
           setCurrentScriptId(incomingScript.id);
         }
         setMode('edit');
+        setEditorStage('ready');
         showToast(`공유받은 대본 '${shared.title}'을(를) 보관함에 저장했습니다!`);
       } catch (err: any) {
         showToast(err?.message || '공유 링크를 해석하지 못했습니다.', 'error');
@@ -535,6 +537,7 @@ export function App() {
     hasSpokenStartedRef.current = false;
     setHasSpokenStarted(false);
     setMode('edit');
+    setEditorStage('ready');
     setSpeechError(null);
   }, []);
 
@@ -775,6 +778,8 @@ export function App() {
         <EditorView
           scripts={scripts}
           currentScriptId={currentScriptId}
+          viewStage={editorStage}
+          onChangeViewStage={setEditorStage}
           onSelectScript={handleSelectScript}
           onUpdateScript={handleUpdateScript}
           onCreateScript={handleCreateScript}
