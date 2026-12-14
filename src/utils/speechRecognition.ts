@@ -940,6 +940,20 @@ const NON_SPOKEN_INSERT_KEYWORDS = new Set([
 const SPOKEN_POLITE_ENDING_REGEX =
   /(?:니다|해요|세요|예요|에요|까요|죠|네요|거든요|잖아요|할게요|볼까요|군요|나요|어요|아요)[.?!]?$/;
 
+const STRICT_SPACE_CUE_KEYWORDS = new Set([
+  '인트로', 'intro', '오프닝', 'opening', '프롤로그', 'prologue',
+  '바디', 'body', '아웃트로', 'outro', '클로징', 'closing', '엔딩', 'ending', '에필로그', 'epilogue',
+  '인써트', '인서트', 'insert', 'ins', '인써트영상', '인서트영상', '인써트화면', '인서트화면',
+  '자료화면', '자료영상', '자료사진', '참고화면', '화면전환', '화면구성', '화면설명',
+  '자막', '하단자막', '상단자막', '전체자막', '타이틀자막', '자막삽입',
+  'cg', '씨지', 'vcr', 'vtr', 'pip', 'bgm', '비지엠', '배경음', '배경음악', '효과음', 'sfx', 'se',
+  '브릿지', '브리지', '범퍼', '크레딧', '엔딩크레딧', '페이드인', '페이드아웃', '디졸브', '암전', '블랙아웃',
+  's#', 'cue', 'cut', 'cam', '풀샷', '바스트샷', '클로즈업',
+]);
+
+const SPOKEN_CLAUSE_HINT_REGEX =
+  /(?:은|는|이|가|을|를|에|에서|으로|로|에게|한테|하면|서면|되면|이면|때는|위해|위한|대한|같은|처럼|하고|이며|이고|는데|지만|면서|니까|거든)[,.\s]?$/;
+
 /**
  * 한 줄 전체가 "(웃음)", "(박수)", "(잠시 멈춤)" 같은 짧은 연기 지문인지 판별
  * (이 줄 자체는 색상을 입히지 않되, 같은 발표자의 다음 대사 색상은 유지)
@@ -1021,12 +1035,18 @@ export function isInsertedNonSpokenCueLine(rawCleanLine: string): boolean {
     }
   }
 
-  // 9) 비발화 삽입 키워드 + 짧은 연출/미디어 구문 (발화 종결어미 없는 28자 이하):
+  // 9) 명확한 방송 연출/구역 키워드 + 짧은 연출 구문 (콜론·괄호 없는 일반 명사 '카메라 앞에 서면...' 등의 오분류 방지!)
   // 예: "인써트 영상 15초", "인트로 타이틀 노출", "바디 파트 시작", "자료화면 삽입"
   const spaceCue = stripped.match(/^([가-힣a-zA-Z#]+)(?:\s*\d{1,3})?\s+(.+)$/);
-  if (spaceCue && stripped.length <= 28 && !SPOKEN_POLITE_ENDING_REGEX.test(stripped)) {
+  if (
+    spaceCue &&
+    stripped.length <= 28 &&
+    !SPOKEN_POLITE_ENDING_REGEX.test(stripped) &&
+    !SPOKEN_CLAUSE_HINT_REGEX.test(stripped) &&
+    !/[‘’“”"']/.test(stripped)
+  ) {
     const kwKey = spaceCue[1].toLowerCase();
-    if (NON_SPOKEN_INSERT_KEYWORDS.has(kwKey)) {
+    if (STRICT_SPACE_CUE_KEYWORDS.has(kwKey)) {
       return true;
     }
   }
