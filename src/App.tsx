@@ -682,16 +682,9 @@ export function App() {
     resetVoiceJumpLocks();
     globalAudioState.matchStatus = 'idle';
     const header = [
-      `=== Smart Teleprompter Voice Debug Log (lines=${lines.length}, tokens=${tokens.length}) ===`,
-      ...lines.slice(0, 14).map(
-        (l, idx) =>
-          `L${idx}(s${l.sentenceIndex}${l.isNonSpokenInsert ? ',NON_SPOKEN' : ''}): ${l.tokens
-            .map((t) => `${t.index}:${t.word}`)
-            .join(' ')}`
-      ),
-      '--- Events ---',
+      `=== Smart Teleprompter Voice Debug Log (title="${activeScript?.title || '제목 없음'}", lines=${lines.length}, tokens=${tokens.length}) ===`,
     ];
-    clearVoiceDebugLog(header);
+    clearVoiceDebugLog(header, lines, activeScript?.title || '제목 없음');
     setMode('prompt');
     setIsPlaying(true);
     hasSpokenStartedRef.current = false;
@@ -703,7 +696,7 @@ export function App() {
     setElapsedSeconds(0);
     setProgressPercent(0);
     setSpeechError(null);
-  }, [lines, tokens, resetVoiceJumpLocks]);
+  }, [lines, tokens, activeScript?.title, resetVoiceJumpLocks]);
 
   const handleUpdateSettings = useCallback((newSettings: Partial<PrompterSettings>) => {
     setSettings((prev) => ({ ...prev, ...newSettings }));
@@ -719,6 +712,12 @@ export function App() {
     resetVoiceJumpLocks();
     globalAudioState.matchStatus = 'idle';
     tokenIndexRef.current = index;
+    const selTok = tokens[index];
+    if (selTok) {
+      pushVoiceDebugLog(
+        `[${Math.round(performance.now() % 100000)}][MANUAL] -> ${index}:${selTok.word}(s${selTok.sentenceIndex})`
+      );
+    }
     hasSpokenStartedRef.current = false;
     setCurrentSpokenTokenIndex(index);
     setHasSpokenStarted(false);
@@ -726,13 +725,19 @@ export function App() {
     if (startPlaying) {
       setIsPlaying(true);
     }
-  }, [resetVoiceJumpLocks]);
+  }, [resetVoiceJumpLocks, tokens]);
 
   // 스크롤이 진행됨에 따라 현재 가이드라인에 위치한 문장의 첫 토큰 인덱스를 동기화
   const handleSyncGuideTokenIndex = useCallback((index: number, isManualSeek: boolean = false) => {
     if (isManualSeek) {
       resetVoiceJumpLocks();
       tokenIndexRef.current = index;
+      const selTok = tokens[index];
+      if (selTok) {
+        pushVoiceDebugLog(
+          `[${Math.round(performance.now() % 100000)}][MANUAL] -> ${index}:${selTok.word}(s${selTok.sentenceIndex})`
+        );
+      }
       hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(index);
       lastManualJumpTimeRef.current = performance.now();

@@ -319,20 +319,6 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
                     {/* 실시간 마이크 볼륨 레벨 바 (격리된 경량 5개 LED) */}
                     <MicVolumeMeter active={isListening && settings.voiceTracking} />
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={handleCopyDebugLog}
-                    title="방금 음성인식된 텍스트와 스크롤 매칭 진단 로그를 클립보드에 복사합니다"
-                    className={`flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-bold border transition-colors ${
-                      copiedDebugLog
-                        ? 'bg-emerald-700/90 border-emerald-400 text-white'
-                        : 'bg-[#1c1d24] hover:bg-gray-700 border-gray-700 text-gray-200'
-                    }`}
-                  >
-                    {copiedDebugLog ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                    <span>{copiedDebugLog ? '복사됨!' : '진단 로그 복사'}</span>
-                  </button>
                 </div>
               ) : (
                 <div className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold bg-[#181920]/95 border border-gray-700 text-gray-300">
@@ -522,6 +508,21 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
           </button>
         </div>
       </div>
+
+      {/* 상시 노출 진단 로그 복사 버튼 (재생 중 상단/하단 바가 숨겨져도 우측 하단에 항상 유지) */}
+      <button
+        type="button"
+        onClick={handleCopyDebugLog}
+        title="음성인식 및 스크롤 매칭 진단 로그를 클립보드에 복사합니다"
+        className={`fixed bottom-6 right-6 z-50 flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold border shadow-xl transition-all ${
+          copiedDebugLog
+            ? 'bg-emerald-600 border-emerald-400 text-white scale-105'
+            : 'bg-[#14151c]/90 hover:bg-gray-800 border-gray-600/80 text-gray-100'
+        }`}
+      >
+        {copiedDebugLog ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4 text-blue-400" />}
+        <span>{copiedDebugLog ? '로그 복사됨!' : '진단 로그 복사'}</span>
+      </button>
     </>
   );
 };

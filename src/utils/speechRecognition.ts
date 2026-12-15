@@ -8,17 +8,31 @@ export const globalAudioState = {
   matchStatus: 'idle' as 'idle' | 'matched' | 'searching' | 'resyncing',
   lastMatchZone: 'NONE' as string,
   debugLog: [] as string[],
+  debugHeaderCount: 0,
+  debugScriptLines: [] as ScriptLine[],
+  debugScriptTitle: '',
 };
 
-export function clearVoiceDebugLog(headerLines: string[] = []): void {
+export function clearVoiceDebugLog(
+  headerLines: string[] = [],
+  scriptLines: ScriptLine[] = [],
+  scriptTitle: string = ''
+): void {
   globalAudioState.debugLog = [...headerLines];
+  globalAudioState.debugHeaderCount = headerLines.length;
+  globalAudioState.debugScriptLines = scriptLines;
+  globalAudioState.debugScriptTitle = scriptTitle;
 }
 
 export function pushVoiceDebugLog(entry: string): void {
   globalAudioState.debugLog.push(entry);
-  if (globalAudioState.debugLog.length > 90) {
-    // 앞쪽 대본 구조 헤더(최대 16줄)는 보존하고 오래된 이벤트만 회전
-    globalAudioState.debugLog.splice(16, globalAudioState.debugLog.length - 90);
+  const maxTotal = globalAudioState.debugHeaderCount + 200;
+  if (globalAudioState.debugLog.length > maxTotal) {
+    // 헤더는 보존하고 오래된 이벤트만 회전 (최근 200개 이벤트 유지)
+    globalAudioState.debugLog.splice(
+      globalAudioState.debugHeaderCount,
+      globalAudioState.debugLog.length - maxTotal
+    );
   }
 }
 
@@ -26,7 +40,58 @@ export function getVoiceDebugLogText(): string {
   if (globalAudioState.debugLog.length === 0) {
     return '[Smart Teleprompter 진단 로그] 아직 기록된 음성 인식 이벤트가 없습니다. 프롬프터를 시작하고 말씀하신 뒤 다시 눌러 주세요.';
   }
-  return globalAudioState.debugLog.join('\n');
+
+  const lines = globalAudioState.debugScriptLines;
+  const headerPart = globalAudioState.debugLog.slice(0, globalAudioState.debugHeaderCount);
+  const eventPart = globalAudioState.debugLog.slice(globalAudioState.debugHeaderCount);
+
+  const contextLines: string[] = [];
+  if (lines.length > 0) {
+    // 이벤트에 등장한 토큰 인덱스의 범위를 자동 추출해 실제 테스트 구간 대본 줄을 포함
+    let minTok = Infinity;
+    let maxTok = -1;
+    for (const ev of eventPart) {
+      const matches = ev.matchAll(/(?:cur=|->\s*)(\d+):/g);
+      for (const m of matches) {
+        const idx = Number(m[1]);
+        if (Number.isFinite(idx)) {
+          if (idx < minTok) minTok = idx;
+          if (idx > maxTok) maxTok = idx;
+        }
+      }
+    }
+
+    let startLine = 0;
+    let endLine = Math.min(lines.length - 1, 14);
+    if (minTok <= maxTok) {
+      let foundStart = -1;
+      let foundEnd = -1;
+      for (let i = 0; i < lines.length; i++) {
+        const toks = lines[i].tokens;
+        if (toks.length === 0) continue;
+        const firstIdx = toks[0].index;
+        const lastIdx = toks[toks.length - 1].index;
+        if (foundStart === -1 && lastIdx >= minTok) foundStart = i;
+        if (firstIdx <= maxTok) foundEnd = i;
+      }
+      if (foundStart !== -1 && foundEnd !== -1) {
+        startLine = Math.max(0, foundStart - 2);
+        endLine = Math.min(lines.length - 1, Math.min(foundEnd + 3, startLine + 39));
+      }
+    }
+
+    contextLines.push(`--- Active Script Lines (L${startLine}..L${endLine}) ---`);
+    for (let i = startLine; i <= endLine; i++) {
+      const l = lines[i];
+      contextLines.push(
+        `L${i}(s${l.sentenceIndex}${l.isNonSpokenInsert ? ',NON_SPOKEN' : ''}): ${l.tokens
+          .map((t) => `${t.index}:${t.word}`)
+          .join(' ')}`
+      );
+    }
+  }
+
+  return [...headerPart, ...contextLines, '--- Events ---', ...eventPart].join('\n');
 }
 
 interface IWindow extends Window {
