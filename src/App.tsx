@@ -290,12 +290,19 @@ export function App() {
     [resetVoiceJumpLocks]
   );
 
-  // NG 대처: 왼쪽 화살표(←) 누르면 정확히 '한 문장 위로' 이동 (다시 말하기 시작할 때까지 대기)
+  // NG 대처: 왼쪽 화살표(←) 누르면 비발화 삽입글을 건너뛰고 직전 '실제 발화 문장'으로 이동
   const handleRewindLine = useCallback(() => {
     if (sentenceLines.length === 0) return;
 
     const currentSentenceIdx = getCurrentSentenceIndex();
-    const targetSentenceIdx = Math.max(0, currentSentenceIdx - 1);
+    let targetSentenceIdx = Math.max(0, currentSentenceIdx - 1);
+    while (
+      targetSentenceIdx > 0 &&
+      (sentenceLines[targetSentenceIdx]?.isNonSpokenInsert ||
+        sentenceLines[targetSentenceIdx]?.tokens.every((t) => isSkippableToken(t)))
+    ) {
+      targetSentenceIdx--;
+    }
     const targetSentence = sentenceLines[targetSentenceIdx];
 
     if (targetSentence && targetSentence.tokens.length > 0) {
@@ -316,12 +323,19 @@ export function App() {
     }
   }, [getCurrentSentenceIndex, sentenceLines, resetVoiceJumpLocks, tokens]);
 
-  // 오른쪽 화살표(→): 한 문장 아래로 이동
+  // 오른쪽 화살표(→): 비발화 표지/코너/인써트를 건너뛰고 다음 '실제 발화 문장'으로 1번에 이동
   const handleAdvanceLine = useCallback(() => {
     if (sentenceLines.length === 0) return;
 
     const currentSentenceIdx = getCurrentSentenceIndex();
-    const targetSentenceIdx = Math.min(sentenceLines.length - 1, currentSentenceIdx + 1);
+    let targetSentenceIdx = Math.min(sentenceLines.length - 1, currentSentenceIdx + 1);
+    while (
+      targetSentenceIdx < sentenceLines.length - 1 &&
+      (sentenceLines[targetSentenceIdx]?.isNonSpokenInsert ||
+        sentenceLines[targetSentenceIdx]?.tokens.every((t) => isSkippableToken(t)))
+    ) {
+      targetSentenceIdx++;
+    }
     const targetSentence = sentenceLines[targetSentenceIdx];
 
     if (targetSentence && targetSentence.tokens.length > 0) {

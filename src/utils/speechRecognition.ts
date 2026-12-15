@@ -332,6 +332,7 @@ const ENGLISH_PHONETIC_MAP: Record<string, string[]> = {
   vcr: ['브이씨알', '브이시알'],
   cg: ['씨지', '시지'],
   qna: ['큐앤에이', '큐엔에이'],
+  ox: ['오엑스', '오엑'],
   pr: ['피알'],
   hr: ['에이치알'],
   ir: ['아이알'],
@@ -679,9 +680,9 @@ export function buildPhoneticVariants(rawWord: string, cleaned: string): string[
     } else if (
       eng.length >= 1 &&
       eng.length <= 5 &&
-      (koSuffix.length > 0 || /^[A-Z]{2,5}/.test(rawWord.replace(/^[^A-Za-z]+/, '')))
+      (koSuffix.length > 0 || /^[A-Z]{1,5}$/.test(rawWord.replace(/[^A-Za-z]/g, '')))
     ) {
-      // 한글이 붙은 영문 약어(mc훈, dj철수, a팀, k팝) 또는 대문자 약어(ETF, NFT, MBTI, KTX)는 알파벳 한글 음가로 자동 확장
+      // 한글이 붙은 영문 약어(mc훈, a를, x입니다) 또는 대문자 단일/약어(O, X, O,X, A, B, ETF, MBTI)는 알파벳 한글 음가로 자동 확장
       let spelled = '';
       for (let i = 0; i < eng.length; i++) {
         spelled += ENGLISH_LETTER_KOREAN[eng[i]] || '';
@@ -760,7 +761,7 @@ const JONG_JAMO = [
 export function toKoreanPronunciationKey(str: string): string {
   if (!str) return '';
   let out = '';
-  let prevHadCoda = false;
+  let prevCoda = 0;
   for (let i = 0; i < str.length; i++) {
     const code = str.charCodeAt(i);
     if (code >= 0xac00 && code <= 0xd7a3) {
@@ -772,19 +773,24 @@ export function toKoreanPronunciationKey(str: string): string {
       else if (jung === 3) jung = 7;
       else if (jung === 10 || jung === 11) jung = 15;
       else if (jung === 19) jung = 20;
-      if (!(cho === 11 && prevHadCoda)) {
+      // 받침 뒤 무음 초성 'ㅇ' 연음 통합 + 유성 공명음(ㄴ=4, ㄹ=8, ㅁ=16, ㅇ=21) 뒤 약화 초성 'ㅎ'(18) 탈락 통합
+      // -> "정무늬" <-> "정문이" <-> "정문희", "빵무늬로" <-> "빵문이로" <-> "빵문희로" 정확 일치!
+      const isSilentLiaison = cho === 11 && prevCoda !== 0;
+      const isSonorantHDrop =
+        cho === 18 && (prevCoda === 4 || prevCoda === 8 || prevCoda === 16 || prevCoda === 21);
+      if (!isSilentLiaison && !isSonorantHDrop) {
         out += CHO_JAMO[cho];
       }
       out += String.fromCharCode(0x314f + jung);
       if (jong !== 0) {
         out += JONG_JAMO[jong];
-        prevHadCoda = true;
+        prevCoda = jong;
       } else {
-        prevHadCoda = false;
+        prevCoda = 0;
       }
     } else {
       out += str[i];
-      prevHadCoda = false;
+      prevCoda = 0;
     }
   }
   return out;
@@ -1101,6 +1107,15 @@ export function isInsertedNonSpokenCueLine(rawCleanLine: string): boolean {
 
   // 5) 순수 구역/단계 표기: "1부", "2장", "Part 1", "Scene 2", "S#1"
   if (isTimeOrSectionLabel(stripped)) return true;
+
+  // 5-B) 방송 코너/섹션 제목 + 소요시간 표기: "3. 키워드 토크 5문5답 – 잘 쓴 글 (3m 30s)", "8. 마무리 (3m)", "오프닝 (4분)"
+  if (
+    trimmed.length <= 64 &&
+    !SPOKEN_POLITE_ENDING_REGEX.test(trimmed) &&
+    /\(\s*\d{1,3}\s*(?:분|초|m|s|min|sec)(?:\s*\d{1,2}\s*(?:초|s|sec))?\s*\)\s*$/i.test(trimmed)
+  ) {
+    return true;
+  }
 
   // 6) 괄호 접두사 형태: "[인써트] 현장 영상 15초", "(자료화면) 2026년 통계", "<자막> ..."
   const bracketLead = stripped.match(/^[\[\(\【\<\《\「『]([^\]\)\】\>\》\」』\r\n]{1,18})[\]\)\】\>\》\」』]\s*(.*)$/);
