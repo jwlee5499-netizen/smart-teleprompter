@@ -612,25 +612,32 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                 globalAudioState.lastTranscriptTime > 0
                   ? now - globalAudioState.lastTranscriptTime
                   : Infinity;
+              const timeSinceLoudVoice =
+                globalAudioState.lastLoudVoiceTime > 0
+                  ? now - globalAudioState.lastLoudVoiceTime
+                  : Infinity;
+              const isVoiceAudiblyActive =
+                timeSinceTranscript < 2200 || timeSinceLoudVoice < 1400;
               const isSpeakerActivelyReading =
                 timeSinceLastMatch < 1800 &&
-                (timeSinceVoice < 1800 || globalAudioState.volume > 4);
+                (timeSinceVoice < 1800 || timeSinceLoudVoice < 1400);
 
               const gapToConfirmed = confirmedTargetYRef.current - scrollYRef.current;
 
-              // [발화 중 문맥 순항 (Active Paraphrase Continuity Glide)]:
-              // 발표자가 대본과 다르게 의역/애드리브하거나 외래어를 다르게 발음해 1.1초 이상 직접 매칭이 없더라도,
-              // 실제 음성인식 발화 텍스트가 계속 들어오고 있다면(1.5초 이내) 화면이 멈춰 버리지 않도록
-              // 차분한 읽기 속도(0.25~0.44줄/초)로 최대 1.85줄까지 부드럽게 따라 올라갑니다.
-              // (말을 멈추거나 주변 잡음만 있을 때는 lastTranscriptTime이 갱신되지 않아 즉시 정지!)
+              // [하이브리드 발화·문맥 연속 순항 (Hybrid Voice-Active Continuity Glide)]:
+              // 1) 발표자가 대본과 다르게 의역/애드리브하거나,
+              // 2) 브라우저 음성인식(Chrome STT)이 일시적으로 2~4초 응답이 지연되는 동안에도,
+              // 마이크에서 주변 소음보다 뚜렷한 화자 음성(lastLoudVoiceTime < 1.4s) 또는 실시간 발화가 계속 들어오고 있다면
+              // 화면이 딱 멈추지 않고 화자의 평균 낭독 속도로 최대 3.5줄까지 자연스럽게 따라 올라갑니다.
+              // (말을 멈추면 1.4초 이내 즉시 감속 정지하며, 다음 문맥 앵커 단어가 잡히는 즉시 정확한 위치로 자동 재동기화!)
               const isLiveParaphrasing =
-                timeSinceTranscript < 1500 &&
-                timeSinceLastMatch >= 1100 &&
+                isVoiceAudiblyActive &&
+                timeSinceLastMatch >= 900 &&
                 gapToConfirmed <= 0.5;
               const effectiveCeilingY = isLiveParaphrasing
                 ? Math.min(
                     maxScrollY,
-                    Math.max(maxSafeCeilingYRef.current, confirmedTargetYRef.current + lh * 1.85)
+                    Math.max(maxSafeCeilingYRef.current, confirmedTargetYRef.current + lh * 3.5)
                   )
                 : maxSafeCeilingYRef.current;
               const headroomToCeiling = Math.max(0, effectiveCeilingY - scrollYRef.current);
@@ -654,10 +661,10 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
                   const followSpeed = predictedSpeedRef.current * 0.82 + gapToConfirmed * gain;
                   desiredVelocity = Math.min(maxSafeVelocity, followSpeed, brakingLimitVelocity);
                 } else if (isLiveParaphrasing) {
-                  // 의역/외래어 발화 중에도 멈추지 않고 차분한 낭독 속도로 연속 순항
+                  // 의역/외래어/STT 일시 지연 중에도 멈추지 않고 화자 낭독 리듬으로 부드럽게 연속 순항
                   const paraphraseCruise = Math.min(
-                    lh * 0.44,
-                    Math.max(lh * 0.25, predictedSpeedRef.current * 0.56)
+                    lh * 0.54,
+                    Math.max(lh * 0.28, predictedSpeedRef.current * 0.65)
                   );
                   desiredVelocity = Math.min(maxSafeVelocity, paraphraseCruise, brakingLimitVelocity);
                 } else if (isSpeakerActivelyReading) {
