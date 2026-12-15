@@ -3005,17 +3005,29 @@ export function findMatchingTokenIndex(
         }
       }
 
-      // 1발화어 -> 2대본토큰 결합 보강 ("지금이" -> "지금" + "이", "엠씨훈" -> "MC" + "훈")
+      // 1발화어 -> 2대본토큰 결합 보강 ("지금이" -> "지금" + "이", "빌캠벨" -> "빌" + "캠벨은", "엠씨훈" -> "MC" + "훈")
+      // ★ 반드시 같은 문장 내부이고, 앞 토큰 단독으로는 매칭되지 않으며, 발화어가 앞 토큰 전체 + 뒷 토큰 1~2글자 이상을 실제로 포함할 때만 허용
+      //   ("멘토는"->"멘토는+답을", "전문가입니다"->"전문가입니다+빌" 오결합 원천 차단!)
       if (sim < 0.85 && c >= 1 && spLen >= 3) {
         const prevTok = tokens[candIndices[c - 1]];
-        const combLen = candCleanLen[c - 1] + cwLen;
+        const sameSentence = prevTok.sentenceIndex === tok.sentenceIndex;
+        const prevLen = candCleanLen[c - 1];
+        const combLen = prevLen + cwLen;
         if (
-          Math.abs(combLen - spLen) <= 2 ||
-          (prevTok.phoneticWords && prevTok.phoneticWords.length > 0) ||
-          (tok.phoneticWords && tok.phoneticWords.length > 0)
+          sameSentence &&
+          spLen >= prevLen + 1 &&
+          spLen >= combLen - 1 &&
+          Math.abs(combLen - spLen) <= 1 &&
+          scoreSingleWord(prevTok, spWord, false) < 0.7
         ) {
+          const normSp = normalizeKoreanPhonetic(spWord);
           const combRaw = prevTok.cleanWord + tok.cleanWord;
-          if (combRaw === spWord || isKoreanWordSimilar(combRaw, spWord)) {
+          const normCombRaw = normalizeKoreanPhonetic(combRaw);
+          if (
+            combRaw === spWord ||
+            normCombRaw === normSp ||
+            (isLatest && spLen >= prevLen + 2 && normCombRaw.startsWith(normSp))
+          ) {
             sim = 0.96;
             cellWeight = Math.max(1.38, wWeight * 1.15);
             candStepBack = 2;
@@ -3023,7 +3035,12 @@ export function findMatchingTokenIndex(
             const p1 = prevTok.phoneticWords?.[0] || prevTok.cleanWord;
             const p2 = tok.phoneticWords?.[0] || tok.cleanWord;
             const combPhon = p1 + p2;
-            if (combPhon === spWord || isKoreanWordSimilar(combPhon, spWord)) {
+            const normCombPhon = normalizeKoreanPhonetic(combPhon);
+            if (
+              combPhon === spWord ||
+              normCombPhon === normSp ||
+              (isLatest && spLen >= p1.length + 2 && normCombPhon.startsWith(normSp))
+            ) {
               sim = 0.96;
               cellWeight = Math.max(1.38, wWeight * 1.15);
               candStepBack = 2;
@@ -3132,9 +3149,10 @@ export function findMatchingTokenIndex(
       zoneLabel = 'Z1';
       if (spokenDist <= 5) {
         // 바로 앞 1~5어절: 부분 음절("알아보", "모니")·1음절 오인식("정법서")도 즉각 통과!
-        // 단, 이미 읽은 구간의 앵커 점수가 훨씬 높고(반복어 재전송) 단일어일 때만 오점프 차단
+        // ★ 반드시 이미 읽은 앵커 점수(bestAnchorScore)를 명확히 이겨야만 전진 허용!
+        //    (예: "분야 전문가가"에서 288:전문가가(2.38) 대신 뒤쪽 291:전문가입니다(1.79)로 건너뛰는 현상 원천 차단!)
         const beatAnchor =
-          localMatched >= 2 || localRecencyAdj >= bestAnchorScore + 0.18 || bestAnchorScore < 0.7;
+          bestAnchorScore < 0.7 || localRecencyAdj > bestAnchorScore + 0.16;
         const freshEnoughForSingle = localMatched >= 2 || localS >= S - 2;
         if (localRaw >= 0.62 && beatAnchor && freshEnoughForSingle) {
           passed = true;
@@ -3142,7 +3160,6 @@ export function findMatchingTokenIndex(
         }
       } else {
         // 현재 문장 뒤쪽(+6어절 이상): 최소 2어절 또는 3글자+ 신선한 내용어 + 앵커 우위 필요
-        // (예: "정문으로 인사드리고"가 뒤쪽 "빵무늬로 인사드리고"의 단일어에 오점프하는 현상 원천 차단!)
         const beatAnchor = localRecencyAdj > bestAnchorScore + 0.35;
         if (
           beatAnchor &&
@@ -3157,11 +3174,13 @@ export function findMatchingTokenIndex(
       // [바로 다음 문장 전체 — 앞부분·뒷부분 사각지대 0%!]
       zoneLabel = 'Z2';
       if (remainingSpokenInCurrent === 0) {
-        // 현재 문장을 끝까지 다 읽은 상태: 다음 문장 첫 단어/구절 즉시 부드럽게 진입!
+        // 현재 문장을 끝까지 다 읽은 상태:
+        // 직전 문장 확정([F]) 텍스트가 다음 문장의 유사 어절("전문가는/아니었습니다")에 오매칭되지 않도록
+        // 반드시 앵커 점수를 초과(체인을 실제로 연장하거나 새 발화 시작)할 때만 다음 문장으로 진입!
         if (
           localRaw >= 0.72 &&
           (localMatched >= 2 || localFresh >= 1 || spokenDist <= 2) &&
-          localRecencyAdj >= bestAnchorScore - 0.12
+          localRecencyAdj > bestAnchorScore + 0.05
         ) {
           passed = true;
           distBonus = 0.20 - Math.min(0.35, spokenDist * 0.025);
@@ -3230,19 +3249,22 @@ export function findMatchingTokenIndex(
   }
 
   // 7. 띄어쓰기 완전 붕괴 보완 (예: "소설쓸때는정문으로인사드리고")
-  const fallbackEnd = candIndices[Math.min(C - 1, startCandPos + 14)];
-  const spacelessHit = findSpacelessSyllableMatch(
-    spokenWords.slice(-5),
-    tokens,
-    startIdx + 1,
-    fallbackEnd,
-    5,
-    2,
-    false
-  );
-  if (spacelessHit !== null && spacelessHit > startIdx) {
-    globalAudioState.lastMatchZone = 'Z-SPACELESS';
-    return spacelessHit;
+  //    단, 이미 읽은 앵커 점수가 높은 상태(직전 문장 확정 [F] 재전송 등)에서는 엉뚱한 뒤쪽 토큰으로 점프하지 않도록 차단!
+  if (bestAnchorScore < 2.0) {
+    const fallbackEnd = candIndices[Math.min(C - 1, startCandPos + 14)];
+    const spacelessHit = findSpacelessSyllableMatch(
+      spokenWords.slice(-5),
+      tokens,
+      startIdx + 1,
+      fallbackEnd,
+      5,
+      2,
+      false
+    );
+    if (spacelessHit !== null && spacelessHit > startIdx) {
+      globalAudioState.lastMatchZone = 'Z-SPACELESS';
+      return spacelessHit;
+    }
   }
 
   // 8. 앵커 유지 (Chrome이 이미 읽은 현재 문장 단어를 확정/재전송한 경우):

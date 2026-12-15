@@ -266,13 +266,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       const hasNextRow = nextRowStartIdx !== -1 && nextRowY > currentRowY;
       const hasNextSentence = nextSentenceY > currentRowY;
 
-      // [핵심 1: 지금 말하는 문장이 끝나면, 다음 읽어야 할 문장(nextSentenceY)을 가이드라인 중앙에 배치하되
-      //  발화가 이어지는 동안 급정거(0px/s)하지 않도록 부드러운 순항 여유(lh * 0.72)를 유지합니다]
+      // [핵심 1: 지금 말하는 문장이 끝나면, 다음 읽어야 할 문장(nextSentenceY)을 가이드라인 중앙에 배치하고
+      //  아직 읽지 않은 다음 문장이 가이드라인 위로 먼저 지나가지 않도록 최소 완충(lh * 0.30)만 허용합니다]
       if (isAtSentenceEnd) {
         if (hasNextSentence) {
           return {
             confirmedY: nextSentenceY,
-            safeCeilingY: nextSentenceY + lineHeightPx * 0.72,
+            safeCeilingY: nextSentenceY + lineHeightPx * 0.30,
           };
         }
         return {
@@ -286,7 +286,7 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       if (isAtRowEnd && hasNextRow) {
         return {
           confirmedY: nextRowY,
-          safeCeilingY: nextRowY + lineHeightPx * 0.72,
+          safeCeilingY: nextRowY + lineHeightPx * 0.45,
         };
       }
 
@@ -637,12 +637,12 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
               const posError = confirmedTargetYRef.current - scrollYRef.current;
 
-              // 의역/애드리브/STT 지연 중에도 화자가 계속 말하고 있다면 부드럽게 3.8줄까지 열어두고 순항
-              const isExtendedFlow = isVoiceAudiblyActive && timeSinceLastMatch >= 850;
+              // 의역/애드리브/STT 지연 중에도 화자가 계속 말하고 있다면 부드럽게 2.6줄까지 열어두고 순항
+              const isExtendedFlow = isVoiceAudiblyActive && timeSinceLastMatch >= 1300;
               const effectiveCeilingY = isExtendedFlow
                 ? Math.min(
                     maxScrollY,
-                    Math.max(maxSafeCeilingYRef.current, confirmedTargetYRef.current + lh * 3.8)
+                    Math.max(maxSafeCeilingYRef.current, confirmedTargetYRef.current + lh * 2.6)
                   )
                 : Math.min(maxScrollY, maxSafeCeilingYRef.current);
               const headroomToCeiling = Math.max(0, effectiveCeilingY - scrollYRef.current);
