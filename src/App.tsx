@@ -303,12 +303,18 @@ export function App() {
       lastManualJumpTimeRef.current = performance.now();
       resetVoiceJumpLocks();
       tokenIndexRef.current = targetTokenIdx;
+      const rewTok = tokens[targetTokenIdx];
+      if (rewTok) {
+        pushVoiceDebugLog(
+          `[${Math.round(performance.now() % 100000)}][MANUAL_REW] -> ${targetTokenIdx}:${rewTok.word}(s${rewTok.sentenceIndex})`
+        );
+      }
       hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(targetTokenIdx);
       setHasSpokenStarted(false);
       setManualJumpRevision((r) => r + 1);
     }
-  }, [getCurrentSentenceIndex, sentenceLines, resetVoiceJumpLocks]);
+  }, [getCurrentSentenceIndex, sentenceLines, resetVoiceJumpLocks, tokens]);
 
   // 오른쪽 화살표(→): 한 문장 아래로 이동
   const handleAdvanceLine = useCallback(() => {
@@ -323,12 +329,18 @@ export function App() {
       lastManualJumpTimeRef.current = performance.now();
       resetVoiceJumpLocks();
       tokenIndexRef.current = targetTokenIdx;
+      const advTok = tokens[targetTokenIdx];
+      if (advTok) {
+        pushVoiceDebugLog(
+          `[${Math.round(performance.now() % 100000)}][MANUAL_ADV] -> ${targetTokenIdx}:${advTok.word}(s${advTok.sentenceIndex})`
+        );
+      }
       hasSpokenStartedRef.current = false;
       setCurrentSpokenTokenIndex(targetTokenIdx);
       setHasSpokenStarted(false);
       setManualJumpRevision((r) => r + 1);
     }
-  }, [getCurrentSentenceIndex, sentenceLines, resetVoiceJumpLocks]);
+  }, [getCurrentSentenceIndex, sentenceLines, resetVoiceJumpLocks, tokens]);
 
   // Save scripts to localStorage safely
   useEffect(() => {
@@ -464,6 +476,8 @@ export function App() {
     tracker.start(
       (transcript: string, isFinal: boolean) => {
         const now = performance.now();
+        // 자동 복구 등으로 정상 음성인식이 다시 들어오면 일시적 오류 배너를 즉시 해제
+        setSpeechError((prev) => (prev ? null : prev));
         // Ignore stale recognition events right after manual sentence jump (← / → / click)
         if (now - lastManualJumpTimeRef.current < 650) {
           return;

@@ -7,6 +7,8 @@ export const globalAudioState = {
   lastTranscriptTime: 0,
   matchStatus: 'idle' as 'idle' | 'matched' | 'searching' | 'resyncing',
   lastMatchZone: 'NONE' as string,
+  srRunning: false,
+  srRecoveries: 0,
   debugLog: [] as string[],
   debugHeaderCount: 0,
   debugScriptLines: [] as ScriptLine[],
@@ -91,7 +93,14 @@ export function getVoiceDebugLogText(): string {
     }
   }
 
-  return [...headerPart, ...contextLines, '--- Events ---', ...eventPart].join('\n');
+  const now = typeof performance !== 'undefined' ? performance.now() : 0;
+  const lastTrAgo =
+    globalAudioState.lastTranscriptTime > 0
+      ? `${Math.round(now - globalAudioState.lastTranscriptTime)}ms ago`
+      : 'never';
+  const statusLine = `status: srRunning=${globalAudioState.srRunning}, srRecoveries=${globalAudioState.srRecoveries}, vol=${globalAudioState.volume}, lastTranscript=${lastTrAgo}`;
+
+  return [...headerPart, statusLine, ...contextLines, '--- Events ---', ...eventPart].join('\n');
 }
 
 interface IWindow extends Window {
@@ -3398,13 +3407,23 @@ export function findMatchingTokenIndex(
 
 export class SpeechTracker {
   private recognition: any = null;
+  private SpeechRecCtor: any = null;
+  private recognitionInstanceId: number = 0;
   private isListeningRequested: boolean = false;
+  private isRecognitionRunning: boolean = false;
   private startSessionId: number = 0;
   private audioContext: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private microphoneStream: MediaStream | null = null;
+  private audioMeterStartedForSession: number = -1;
   private volumeIntervalId: ReturnType<typeof setInterval> | null = null;
+  private watchdogIntervalId: ReturnType<typeof setInterval> | null = null;
   private restartTimerId: ReturnType<typeof setTimeout> | null = null;
+  private restartBackoffMs: number = 160;
+  private lastStartAttemptTime: number = 0;
+  private lastResultTime: number = 0;
+  private lastInterimWasUnfinalized: boolean = false;
+  private activeVoiceWindowMs: number = 0;
   private lastInterimTranscript: string = '';
   private lastInterimEmitTime: number = 0;
   private lastFinalTailWords: string[] = [];
@@ -3418,48 +3437,140 @@ export class SpeechTracker {
 
   constructor() {
     const win = typeof window !== 'undefined' ? (window as IWindow) : null;
-    const SpeechRec = win?.SpeechRecognition || win?.webkitSpeechRecognition;
+    this.SpeechRecCtor = win?.SpeechRecognition || win?.webkitSpeechRecognition || null;
+  }
 
-    if (SpeechRec) {
-      this.initRecognition(SpeechRec);
+  private logSr(tag: string, detail: string = '') {
+    const tsShort = typeof performance !== 'undefined' ? Math.round(performance.now() % 100000) : 0;
+    pushVoiceDebugLog(`[${tsShort}][${tag}]${detail ? ' ' + detail : ''}`);
+  }
+
+  private disposeRecognitionInstance() {
+    this.recognitionInstanceId++;
+    this.isRecognitionRunning = false;
+    globalAudioState.srRunning = false;
+    if (this.recognition) {
+      const old = this.recognition;
+      this.recognition = null;
+      try {
+        old.onstart = null;
+        old.onresult = null;
+        old.onerror = null;
+        old.onend = null;
+        old.abort();
+      } catch (e) {}
     }
   }
 
-  private initRecognition(SpeechRec: any) {
-    try {
-      this.recognition = new SpeechRec();
-      this.recognition.continuous = true;
-      this.recognition.interimResults = true;
-      this.recognition.maxAlternatives = 1;
-      this.recognition.lang = this.language;
+  private scheduleRestart(delayMs?: number) {
+    if (!this.isListeningRequested) return;
+    if (this.restartTimerId) {
+      clearTimeout(this.restartTimerId);
+      this.restartTimerId = null;
+    }
+    const wait = delayMs ?? this.restartBackoffMs;
+    this.restartTimerId = setTimeout(() => {
+      this.restartTimerId = null;
+      if (this.isListeningRequested) {
+        this.launchFreshRecognition();
+      }
+    }, wait);
+  }
 
-      this.recognition.onstart = () => {
-        if (this.isListeningRequested && this.onStateChangeCallback) {
+  private launchFreshRecognition() {
+    if (!this.isListeningRequested || !this.SpeechRecCtor) return;
+
+    if (this.restartTimerId) {
+      clearTimeout(this.restartTimerId);
+      this.restartTimerId = null;
+    }
+
+    // 이전 인스턴스의 지연 onend/onerror가 새 세션을 방해하지 않도록 완전 폐기 후 새 인스턴스 생성
+    this.disposeRecognitionInstance();
+    const recId = this.recognitionInstanceId;
+    const activeSessionId = this.startSessionId;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.lastStartAttemptTime = now;
+    this.lastInterimTranscript = '';
+    this.lastInterimWasUnfinalized = false;
+    this.activeVoiceWindowMs = 0;
+
+    try {
+      const rec = new this.SpeechRecCtor();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      rec.lang = this.language;
+      this.recognition = rec;
+
+      rec.onstart = () => {
+        if (recId !== this.recognitionInstanceId || !this.isListeningRequested) return;
+        this.isRecognitionRunning = true;
+        globalAudioState.srRunning = true;
+        this.restartBackoffMs = 160;
+        const startNow = performance.now();
+        this.lastStartAttemptTime = startNow;
+        this.logSr('SR_START', `lang=${this.language}`);
+        if (this.onStateChangeCallback) {
           this.onStateChangeCallback(true);
+        }
+        // 음성인식이 마이크를 우선 확보한 직후 경량 오디오 미터를 병렬 가동 (Windows WASAPI 충돌 및 권한 경합 차단)
+        if (this.audioMeterStartedForSession !== activeSessionId) {
+          this.audioMeterStartedForSession = activeSessionId;
+          void this.startAudioMeter(this.onVolumeChangeCallback, activeSessionId);
         }
       };
 
-      this.recognition.onresult = (event: any) => {
-        if (!this.isListeningRequested) return;
-        const latestIdx = event.results.length - 1;
-        if (latestIdx < event.resultIndex) return;
+      rec.onresult = (event: any) => {
+        if (recId !== this.recognitionInstanceId || !this.isListeningRequested) return;
+        if (!event?.results || event.results.length === 0) return;
 
-        const latestItem = event.results[latestIdx];
-        const rawTranscript = (latestItem[0]?.transcript || '').trim();
-        const isFinal = !!latestItem.isFinal;
+        // Chrome은 event.results[resultIndex .. length-1] 구간에 여러 세그먼트를 나누어 보내거나
+        // 마지막 슬롯을 빈 문자열("")로 채워 보내는 경우가 있으므로 전체 활성 구간을 안전하게 합칩니다.
+        const startIdx = Math.max(0, typeof event.resultIndex === 'number' ? event.resultIndex : 0);
+        let combinedFinal = '';
+        let combinedInterim = '';
+        let hasAnyFinal = false;
+        let hasAnyInterim = false;
+
+        for (let i = startIdx; i < event.results.length; i++) {
+          const item = event.results[i];
+          const seg = (item?.[0]?.transcript || '').trim();
+          if (!seg) continue;
+          if (item.isFinal) {
+            combinedFinal += (combinedFinal ? ' ' : '') + seg;
+            hasAnyFinal = true;
+          } else {
+            combinedInterim += (combinedInterim ? ' ' : '') + seg;
+            hasAnyInterim = true;
+          }
+        }
+
+        const rawTranscript = (
+          combinedInterim
+            ? combinedFinal
+              ? `${combinedFinal} ${combinedInterim}`
+              : combinedInterim
+            : combinedFinal
+        ).trim();
 
         if (!rawTranscript) return;
 
+        const isFinal = hasAnyFinal && !hasAnyInterim;
+        const nowResult = performance.now();
+        this.lastResultTime = nowResult;
+        this.lastInterimWasUnfinalized = !isFinal;
+        this.activeVoiceWindowMs = 0;
+
         // 장시간 발화로 한 문장이 지나치게 길어져도 최근 14어절만 매칭에 사용해 O(1) 처리 유지
         const rawWords = rawTranscript.split(/\s+/).filter(Boolean);
-        const now = performance.now();
 
         // Chrome isFinal 경계 직후 1~2어절짜리 짧은 새 구절이 들어오면 직전 문장 끝 2어절만 1.8초 이내로 보강
         let effectiveWords = rawWords;
         if (
           rawWords.length <= 2 &&
           this.lastFinalTailWords.length > 0 &&
-          now - this.lastFinalTime < 1800
+          nowResult - this.lastFinalTime < 1800
         ) {
           effectiveWords = [...this.lastFinalTailWords, ...rawWords];
         }
@@ -3469,21 +3580,22 @@ export class SpeechTracker {
         if (!isFinal) {
           // Chrome이 동일한 interim 결과를 중복/과다 발송할 때 필터링 및 50ms 쓰로틀링
           if (transcript === this.lastInterimTranscript) return;
-          if (now - this.lastInterimEmitTime < 50) return;
+          if (nowResult - this.lastInterimEmitTime < 50) return;
           this.lastInterimTranscript = transcript;
-          this.lastInterimEmitTime = now;
+          this.lastInterimEmitTime = nowResult;
         } else {
           this.lastInterimTranscript = '';
-          this.lastInterimEmitTime = now;
-          this.lastFinalTailWords = rawWords.slice(-2);
-          this.lastFinalTime = now;
+          this.lastInterimEmitTime = nowResult;
+          const finalWords = (combinedFinal || rawTranscript).split(/\s+/).filter(Boolean);
+          this.lastFinalTailWords = finalWords.slice(-2);
+          this.lastFinalTime = nowResult;
         }
 
         // 실시간 음성인식 미니바용 경량 전역 상태 갱신 (React 리렌더링 0회!)
         globalAudioState.lastTranscript =
           rawTranscript.length > 34 ? '…' + rawTranscript.slice(-33) : rawTranscript;
-        globalAudioState.lastTranscriptTime = now;
-        globalAudioState.lastVoiceTime = now;
+        globalAudioState.lastTranscriptTime = nowResult;
+        globalAudioState.lastVoiceTime = nowResult;
 
         if (this.onResultCallback) {
           this.onResultCallback(transcript, isFinal);
@@ -3491,35 +3603,45 @@ export class SpeechTracker {
 
         // Chrome Web Speech API 메모리 누적 방지용 버퍼 리사이클 (45결과마다 문장 끝에서만 재시작)
         if (isFinal && event.results.length >= 45 && this.isListeningRequested) {
+          this.logSr('SR_RECYCLE', `results=${event.results.length}`);
           try {
-            this.recognition.stop();
+            rec.stop();
           } catch (e) {}
         }
       };
 
-      this.recognition.onerror = (event: any) => {
-        if (event.error === 'no-speech' || event.error === 'aborted') {
+      rec.onerror = (event: any) => {
+        if (recId !== this.recognitionInstanceId) return;
+        const errCode = event?.error || 'unknown';
+        this.logSr('SR_ERR', errCode);
+
+        if (errCode === 'no-speech' || errCode === 'aborted') {
           return;
         }
 
-        let userMsg = event.error;
+        let userMsg = errCode;
         let isFatal = false;
-        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
           userMsg = '마이크 권한이 차단되었습니다. 브라우저 주소창 좌측의 설정/자물쇠 아이콘에서 마이크를 허용해주세요.';
           isFatal = true;
-        } else if (event.error === 'network') {
-          userMsg = '음성 인식 서버(인터넷) 연결을 확인해주세요.';
-        } else if (event.error === 'audio-capture') {
+        } else if (errCode === 'network') {
+          userMsg = '음성 인식 서버(인터넷) 연결이 일시적으로 불안정합니다. 자동 복구를 시도합니다.';
+        } else if (errCode === 'audio-capture') {
           userMsg = '마이크 하드웨어를 찾을 수 없습니다. 마이크 연결을 확인해주세요.';
           isFatal = true;
         }
 
         if (isFatal) {
           this.isListeningRequested = false;
+          this.stopWatchdog();
           this.cleanupAudioMeter();
+          this.disposeRecognitionInstance();
           if (this.onStateChangeCallback) {
             this.onStateChangeCallback(false);
           }
+        } else if (errCode === 'network') {
+          // 네트워크 일시 오류 시 잠시 여유를 두고 신선한 인스턴스로 자동 복구
+          this.restartBackoffMs = Math.min(1500, Math.max(500, this.restartBackoffMs * 2));
         }
 
         if (this.onErrorCallback) {
@@ -3527,29 +3649,86 @@ export class SpeechTracker {
         }
       };
 
-      this.recognition.onend = () => {
-        if (this.restartTimerId) {
-          clearTimeout(this.restartTimerId);
-          this.restartTimerId = null;
-        }
+      rec.onend = () => {
+        if (recId !== this.recognitionInstanceId) return;
+        this.isRecognitionRunning = false;
+        globalAudioState.srRunning = false;
+        this.logSr('SR_END');
+
         if (this.isListeningRequested) {
-          this.restartTimerId = setTimeout(() => {
-            this.restartTimerId = null;
-            if (this.isListeningRequested && this.recognition) {
-              try {
-                this.recognition.lang = this.language;
-                this.recognition.start();
-              } catch (e) {}
-            }
-          }, 60);
+          this.scheduleRestart(this.restartBackoffMs);
         } else {
           if (this.onStateChangeCallback) {
             this.onStateChangeCallback(false);
           }
         }
       };
-    } catch (e) {
-      console.error('Failed to init speech recognition:', e);
+
+      rec.start();
+    } catch (e: any) {
+      this.isRecognitionRunning = false;
+      globalAudioState.srRunning = false;
+      this.logSr('SR_START_ERR', e?.name || e?.message || 'unknown');
+      // 절대 조용히 죽지 않고 지수 백오프로 새 인스턴스 재시도!
+      this.restartBackoffMs = Math.min(1500, this.restartBackoffMs * 2);
+      this.scheduleRestart(this.restartBackoffMs);
+    }
+  }
+
+  private startWatchdog() {
+    this.stopWatchdog();
+    this.watchdogIntervalId = setInterval(() => {
+      if (!this.isListeningRequested) {
+        this.stopWatchdog();
+        return;
+      }
+
+      const now = performance.now();
+      const sinceStart = now - this.lastStartAttemptTime;
+      const sinceResult = this.lastResultTime > 0 ? now - this.lastResultTime : sinceStart;
+
+      // 1) 재시작 타이머도 없고 인식도 꺼져 있는 고아 상태 자동 복구
+      if (!this.isRecognitionRunning && !this.restartTimerId && sinceStart >= 1300) {
+        globalAudioState.srRecoveries++;
+        this.logSr('SR_WATCHDOG_DEAD', `sinceStart=${Math.round(sinceStart)}ms`);
+        this.launchFreshRecognition();
+        return;
+      }
+
+      // 2) 마이크에서 실제 화자 음성이 2.2초 이상 계속 들어오는데 Chrome이 3.2초 이상 결과를 안 주는 '좀비 멈춤' 자동 복구
+      if (
+        this.isRecognitionRunning &&
+        this.activeVoiceWindowMs >= 2200 &&
+        sinceResult >= 3200 &&
+        sinceStart >= 3500
+      ) {
+        globalAudioState.srRecoveries++;
+        this.logSr(
+          'SR_WATCHDOG_ZOMBIE',
+          `vol=${globalAudioState.volume} voiceMs=${Math.round(this.activeVoiceWindowMs)} sinceRes=${Math.round(sinceResult)}ms`
+        );
+        this.launchFreshRecognition();
+        return;
+      }
+
+      // 3) 오디오 미터가 없는 환경에서도 interim만 뱉고 4.5초 이상 멈춘 경우 자동 복구
+      if (
+        this.isRecognitionRunning &&
+        this.lastInterimWasUnfinalized &&
+        sinceResult >= 4500 &&
+        sinceStart >= 4500
+      ) {
+        globalAudioState.srRecoveries++;
+        this.logSr('SR_WATCHDOG_STALE_INTERIM', `sinceRes=${Math.round(sinceResult)}ms`);
+        this.launchFreshRecognition();
+      }
+    }, 500);
+  }
+
+  private stopWatchdog() {
+    if (this.watchdogIntervalId) {
+      clearInterval(this.watchdogIntervalId);
+      this.watchdogIntervalId = null;
     }
   }
 
@@ -3561,14 +3740,8 @@ export class SpeechTracker {
   public setLanguage(lang: string) {
     if (this.language === lang) return;
     this.language = lang;
-    if (this.recognition) {
-      this.recognition.lang = lang;
-      // 현재 음성 인식 중이면 언어 변경을 즉시 반영하기 위해 재시작 (onend에서 자동 재시작됨)
-      if (this.isListeningRequested) {
-        try {
-          this.recognition.stop();
-        } catch (e) {}
-      }
+    if (this.isListeningRequested) {
+      this.launchFreshRecognition();
     }
   }
 
@@ -3601,7 +3774,21 @@ export class SpeechTracker {
 
     try {
       if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        // Windows WASAPI AEC 통신 모드 진입으로 인해 webkitSpeechRecognition 오디오 프레임이 끊기는 현상을 막기 위해
+        // 순수 레벨 측정 전용으로 DSP(echoCancellation/noiseSuppression/autoGainControl)를 비활성화합니다.
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+            video: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        }
 
         // getUserMedia 대기 중에 stop() 또는 새 start()가 호출되었다면 스트림 누수를 막기 위해 즉시 해제
         if (!this.isListeningRequested || (sessionId !== undefined && sessionId !== this.startSessionId)) {
@@ -3647,8 +3834,11 @@ export class SpeechTracker {
             const vol = Math.min(100, Math.round((average / 128) * 100));
 
             globalAudioState.volume = vol;
-            if (vol > 4) {
+            if (vol >= 6) {
               globalAudioState.lastVoiceTime = performance.now();
+              this.activeVoiceWindowMs = Math.min(10000, this.activeVoiceWindowMs + 100);
+            } else {
+              this.activeVoiceWindowMs = Math.max(0, this.activeVoiceWindowMs - 50);
             }
 
             if (this.onVolumeChangeCallback && vol !== lastReportedVol) {
@@ -3664,6 +3854,7 @@ export class SpeechTracker {
         return false;
       }
       console.warn('Microphone permission / AudioMeter error:', err);
+      // getUserMedia 실패가 이미 실행 중인 SpeechRecognition을 죽이지 않도록 권한 거부일 때만 에러 안내
       if (this.onErrorCallback) {
         if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
           this.onErrorCallback('브라우저 마이크 접근 권한이 필요합니다. 주소창 좌측 아이콘에서 [마이크 허용]을 선택해주세요.');
@@ -3689,41 +3880,31 @@ export class SpeechTracker {
       return;
     }
 
-    const sessionId = ++this.startSessionId;
+    const win = typeof window !== 'undefined' ? (window as IWindow) : null;
+    this.SpeechRecCtor = win?.SpeechRecognition || win?.webkitSpeechRecognition || this.SpeechRecCtor;
+
+    this.startSessionId++;
     this.onResultCallback = onResult;
     this.onErrorCallback = onError;
     this.onStateChangeCallback = onStateChange;
+    this.onVolumeChangeCallback = onVolume;
     this.isListeningRequested = true;
+    this.restartBackoffMs = 160;
     this.lastInterimTranscript = '';
     this.lastInterimEmitTime = 0;
     this.lastFinalTailWords = [];
     this.lastFinalTime = 0;
+    this.lastResultTime = 0;
+    this.lastInterimWasUnfinalized = false;
+    this.activeVoiceWindowMs = 0;
     globalAudioState.lastTranscript = '';
     globalAudioState.matchStatus = 'idle';
+    globalAudioState.srRecoveries = 0;
 
-    // 항상 경량 오디오 미터를 구동하여 globalAudioState.volume/lastVoiceTime을 유지 (React 상태 업데이트 없이!)
-    await this.startAudioMeter(onVolume, sessionId);
-
-    // 비동기 마이크 초기화 중 stop()이나 다른 start()가 호출되었으면 음성인식을 시작하지 않음
-    if (!this.isListeningRequested || sessionId !== this.startSessionId) {
-      return;
-    }
-
-    if (this.recognition) {
-      this.recognition.lang = this.language;
-      try {
-        this.recognition.start();
-      } catch (e: any) {
-        if (e.name === 'InvalidStateError') {
-          // 이미 동작 중인 경우 정상 리스닝 상태로 유지
-          if (this.onStateChangeCallback) {
-            this.onStateChangeCallback(true);
-          }
-        } else {
-          console.warn('Recognition start error:', e);
-        }
-      }
-    }
+    // 1. SpeechRecognition을 최우선으로 즉시 시작 (getUserMedia 대기 없이 마이크 우선 확보)
+    this.launchFreshRecognition();
+    // 2. 좀비 멈춤 / 무응답 자동 복구 워치독 가동
+    this.startWatchdog();
   }
 
   public clearContextTail() {
@@ -3734,21 +3915,20 @@ export class SpeechTracker {
   public stop() {
     this.startSessionId++;
     this.isListeningRequested = false;
+    this.audioMeterStartedForSession = -1;
     this.lastInterimTranscript = '';
     this.lastFinalTailWords = [];
+    this.lastInterimWasUnfinalized = false;
+    this.activeVoiceWindowMs = 0;
     globalAudioState.lastTranscript = '';
     globalAudioState.matchStatus = 'idle';
+    this.stopWatchdog();
     if (this.restartTimerId) {
       clearTimeout(this.restartTimerId);
       this.restartTimerId = null;
     }
     this.cleanupAudioMeter();
-
-    if (this.recognition) {
-      try {
-        this.recognition.stop();
-      } catch (e) {}
-    }
+    this.disposeRecognitionInstance();
 
     if (this.onStateChangeCallback) {
       this.onStateChangeCallback(false);
