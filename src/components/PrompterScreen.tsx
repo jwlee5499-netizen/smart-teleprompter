@@ -78,6 +78,8 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
   hasSpokenStartedRef.current = hasSpokenStarted;
   const voiceTrackingRef = useRef<boolean>(settings.voiceTracking);
   voiceTrackingRef.current = settings.voiceTracking;
+  const voiceScrollModeRef = useRef<'word' | 'rhythm'>(settings.voiceScrollMode || 'word');
+  voiceScrollModeRef.current = settings.voiceScrollMode || 'word';
   const scrollSpeedRef = useRef<number>(settings.scrollSpeed);
   scrollSpeedRef.current = settings.scrollSpeed;
   const onUpdateProgressRef = useRef(onUpdateProgress);
@@ -112,7 +114,9 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
   // UI state (스크롤 중 리렌더링을 유발하던 hoveredSentenceIdx 상태를 완전히 제거하여 스크롤 중 React 리렌더링 0회 보장)
   const [isChapterDrawerOpen, setIsChapterDrawerOpen] = useState(false);
-  const isActivelyScrolling = isPlaying && (!settings.voiceTracking || hasSpokenStarted);
+  const isActivelyScrolling =
+    isPlaying &&
+    (!settings.voiceTracking || settings.voiceScrollMode === 'rhythm' || hasSpokenStarted);
 
   // 문장별 마지막 발화 토큰 및 다음 문장 첫 발화 토큰 인덱스 O(N) 사전 계산 캐시
   const sentenceNavCache = React.useMemo(() => {
@@ -592,6 +596,40 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             predictedTargetYRef.current = scrollYRef.current;
             maxSafeCeilingYRef.current = scrollYRef.current;
             lastConfirmedYRef.current = scrollYRef.current;
+          } else if (voiceScrollModeRef.current === 'rhythm') {
+            // [말소리 리듬 모드 (VAD Rhythm Conveyor)]:
+            // 단어 매칭·오타·점프 없이 오직 "목소리가 들리면 설정 속도로 부드럽게 상승, 말을 멈추면 딱 정지"!
+            // (주변 팬/에어컨 소음은 적응형 noiseFloor가 자동 필터링)
+            const timeSinceLoudVoice =
+              globalAudioState.lastLoudVoiceTime > 0
+                ? now - globalAudioState.lastLoudVoiceTime
+                : Infinity;
+            const isSpeakingRhythm = timeSinceLoudVoice < 520;
+            if (isSpeakingRhythm && !hasSpokenStartedRef.current) {
+              hasSpokenStartedRef.current = true;
+            }
+
+            const desiredVelocity = isSpeakingRhythm ? scrollSpeedRef.current * 2.0 : 0;
+            // 말하기 시작하면 ~80ms 만에 즉각 부드럽게 출발, 말을 멈추면 ~0.3초 만에 깔끔하게 정지
+            const smoothRate = desiredVelocity > velocityRef.current ? 11.0 : 8.5;
+            const alpha = 1 - Math.exp(-dt * smoothRate);
+            velocityRef.current = Math.max(
+              0,
+              velocityRef.current + (desiredVelocity - velocityRef.current) * alpha
+            );
+            if (velocityRef.current < 0.25 && desiredVelocity === 0) {
+              velocityRef.current = 0;
+            }
+            if (velocityRef.current > 0) {
+              scrollYRef.current = Math.max(
+                0,
+                Math.min(maxScrollY, scrollYRef.current + velocityRef.current * dt)
+              );
+            }
+            confirmedTargetYRef.current = scrollYRef.current;
+            predictedTargetYRef.current = scrollYRef.current;
+            maxSafeCeilingYRef.current = scrollYRef.current;
+            lastConfirmedYRef.current = scrollYRef.current;
           } else {
             // [방송 스튜디오급 연속 유체 컨베이어 엔진 (Silky Fluid Conveyor)]:
             // 급가속·급정거 없는 단일 연속 속도 제어기로, 화자가 말하는 동안에는 물 흐르듯 일정한 리듬으로
@@ -732,13 +770,18 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
 
           if (
             !voiceTrackingRef.current ||
+            voiceScrollModeRef.current === 'rhythm' ||
             (hasSpokenStartedRef.current &&
               scrollYRef.current > confirmedTargetYRef.current + lh * 0.65)
           ) {
             const guideHit = findTokenAtGuideLineRef.current();
             if (guideHit && guideHit.sentenceIndex !== lastSyncedSentenceRef.current) {
               lastSyncedSentenceRef.current = guideHit.sentenceIndex;
-              if (!voiceTrackingRef.current || guideHit.tokenIndex > currentTokenIdxRef.current) {
+              if (
+                !voiceTrackingRef.current ||
+                voiceScrollModeRef.current === 'rhythm' ||
+                guideHit.tokenIndex > currentTokenIdxRef.current
+              ) {
                 currentTokenIdxRef.current = guideHit.tokenIndex;
                 if (onSyncGuideTokenIndexRef.current) {
                   onSyncGuideTokenIndexRef.current(guideHit.tokenIndex);

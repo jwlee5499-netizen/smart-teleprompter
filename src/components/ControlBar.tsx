@@ -19,6 +19,7 @@ import {
   SkipForward,
   Copy,
   Check,
+  Activity,
 } from 'lucide-react';
 import { PrompterSettings } from '../types';
 import { globalAudioState, getVoiceDebugLogText } from '../utils/speechRecognition';
@@ -120,6 +121,56 @@ const LiveSpeechHud: React.FC<{ active: boolean }> = React.memo(({ active }) => 
   );
 });
 
+/**
+ * 격리된 경량 말소리 리듬(VAD) 실시간 감지 상태 배지:
+ * 목소리가 들릴 때만 초록색 "말소리 감지 · 스크롤 중", 멈추면 "말씀하시면 스크롤" 표시 (리렌더링 0회 격리)
+ */
+const RhythmStatusPill: React.FC<{ active: boolean }> = React.memo(({ active }) => {
+  const [speaking, setSpeaking] = useState(false);
+
+  useEffect(() => {
+    if (!active) {
+      setSpeaking(false);
+      return;
+    }
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const isLoud =
+        globalAudioState.isVoiceActive ||
+        (globalAudioState.lastLoudVoiceTime > 0 && now - globalAudioState.lastLoudVoiceTime < 520);
+      setSpeaking((prev) => (prev === isLoud ? prev : isLoud));
+    }, 100);
+    return () => clearInterval(timer);
+  }, [active]);
+
+  return (
+    <div
+      className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold border transition-colors ${
+        active
+          ? speaking
+            ? 'bg-[#082c24]/95 border-teal-400/80 text-teal-200'
+            : 'bg-[#0c1f2e]/95 border-teal-600/60 text-teal-200/90'
+          : 'bg-[#282008]/95 border-yellow-600 text-yellow-300'
+      }`}
+      title="말소리 리듬 모드: 목소리가 들리면 설정 속도로 부드럽게 올라가고, 말을 멈추면 자동 정지합니다"
+    >
+      <Activity
+        className={`w-4 h-4 ${
+          active ? (speaking ? 'text-teal-300' : 'text-teal-400/80') : 'text-yellow-400'
+        }`}
+      />
+      <span>
+        {active
+          ? speaking
+            ? '말소리 감지 · 스크롤 중'
+            : '말소리 리듬 대기 중'
+          : '마이크 연결 중'}
+      </span>
+      <MicVolumeMeter active={active} />
+    </div>
+  );
+});
+
 interface ControlBarProps {
   isPlaying: boolean;
   isSettingsOpen?: boolean;
@@ -133,6 +184,7 @@ interface ControlBarProps {
   progressPercent: number;
   isListening: boolean;
   onToggleVoiceTracking: () => void;
+  onToggleVoiceRhythm?: () => void;
   speechError?: string | null;
   onRetryMic?: () => void;
   onRewindLine?: () => void;
@@ -153,6 +205,7 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
   progressPercent,
   isListening,
   onToggleVoiceTracking,
+  onToggleVoiceRhythm,
   speechError = null,
   onRetryMic,
   onRewindLine,
@@ -285,41 +338,45 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
             <div className="flex items-center gap-3">
               {/* 음성 인식 상태 & 실시간 인식 미니바 & 마이크 볼륨 레벨 게이지 */}
               {settings.voiceTracking ? (
-                <div className="flex items-center gap-2.5">
-                  {showLiveSpeechHud && <LiveSpeechHud active={isListening && settings.voiceTracking} />}
-                  <button
-                    type="button"
-                    onClick={() => setShowLiveSpeechHud((v) => !v)}
-                    title={showLiveSpeechHud ? '실시간 음성인식 미니바 숨기기' : '실시간 음성인식 미니바 표시'}
-                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold border transition-colors ${
-                      isListening
-                        ? hasSpokenStarted
-                          ? 'bg-[#0a261c]/95 border-emerald-500/70 text-emerald-200 hover:bg-[#0e3426]'
-                          : 'bg-[#0c1a36]/95 border-blue-500/70 text-blue-200 hover:bg-[#11244a]'
-                        : 'bg-[#282008]/95 border-yellow-600 text-yellow-300'
-                    }`}
-                  >
-                    <Mic
-                      className={`w-4 h-4 ${
+                (settings.voiceScrollMode || 'word') === 'rhythm' ? (
+                  <RhythmStatusPill active={isListening && settings.voiceTracking} />
+                ) : (
+                  <div className="flex items-center gap-2.5">
+                    {showLiveSpeechHud && <LiveSpeechHud active={isListening && settings.voiceTracking} />}
+                    <button
+                      type="button"
+                      onClick={() => setShowLiveSpeechHud((v) => !v)}
+                      title={showLiveSpeechHud ? '실시간 음성인식 미니바 숨기기' : '실시간 음성인식 미니바 표시'}
+                      className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold border transition-colors ${
                         isListening
                           ? hasSpokenStarted
-                            ? 'text-emerald-400'
-                            : 'text-blue-400'
-                          : 'text-yellow-400'
+                            ? 'bg-[#0a261c]/95 border-emerald-500/70 text-emerald-200 hover:bg-[#0e3426]'
+                            : 'bg-[#0c1a36]/95 border-blue-500/70 text-blue-200 hover:bg-[#11244a]'
+                          : 'bg-[#282008]/95 border-yellow-600 text-yellow-300'
                       }`}
-                    />
-                    <span>
-                      {isListening
-                        ? hasSpokenStarted
-                          ? '강사 읽기 속도 동조 중'
-                          : '첫 발화 대기 중'
-                        : '마이크 대기'}
-                    </span>
+                    >
+                      <Mic
+                        className={`w-4 h-4 ${
+                          isListening
+                            ? hasSpokenStarted
+                              ? 'text-emerald-400'
+                              : 'text-blue-400'
+                            : 'text-yellow-400'
+                        }`}
+                      />
+                      <span>
+                        {isListening
+                          ? hasSpokenStarted
+                            ? '강사 읽기 속도 동조 중'
+                            : '첫 발화 대기 중'
+                          : '마이크 대기'}
+                      </span>
 
-                    {/* 실시간 마이크 볼륨 레벨 바 (격리된 경량 5개 LED) */}
-                    <MicVolumeMeter active={isListening && settings.voiceTracking} />
-                  </button>
-                </div>
+                      {/* 실시간 마이크 볼륨 레벨 바 (격리된 경량 5개 LED) */}
+                      <MicVolumeMeter active={isListening && settings.voiceTracking} />
+                    </button>
+                  </div>
+                )
               ) : (
                 <div className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold bg-[#181920]/95 border border-gray-700 text-gray-300">
                   <span>수동 속도 스크롤 모드</span>
@@ -365,19 +422,43 @@ const ControlBarComponent: React.FC<ControlBarProps> = ({
         }`}
       >
         <div className="bg-[#14151c]/95 border border-gray-700/80 px-6 py-3.5 rounded-2xl shadow-2xl flex items-center gap-4 text-white">
-          {/* 음성 추적 토글 버튼 */}
+          {/* 기존 음성 동조 토글 버튼 (단어/문맥 추적) */}
           <button
             onClick={onToggleVoiceTracking}
             className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all whitespace-nowrap ${
-              settings.voiceTracking
+              settings.voiceTracking && (settings.voiceScrollMode || 'word') === 'word'
                 ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30'
                 : 'bg-gray-800 text-gray-200 hover:bg-gray-700'
             }`}
-            title="강사가 처음 말할 때부터 읽는 속도에 맞춰 스크롤합니다"
+            title="대본 단어와 문맥을 실시간 인식해 읽는 위치에 맞춰 스크롤합니다"
           >
-            {settings.voiceTracking ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
-            <span>음성 동조 {settings.voiceTracking ? 'ON' : 'OFF'}</span>
+            {settings.voiceTracking && (settings.voiceScrollMode || 'word') === 'word' ? (
+              <Mic className="w-5 h-5" />
+            ) : (
+              <MicOff className="w-5 h-5" />
+            )}
+            <span>
+              음성 동조 {settings.voiceTracking && (settings.voiceScrollMode || 'word') === 'word' ? 'ON' : 'OFF'}
+            </span>
           </button>
+
+          {/* 신규 말소리 리듬(VAD) 전용 버튼 — 목소리가 들리면 설정 속도로 상승, 멈추면 정지 */}
+          {onToggleVoiceRhythm && (
+            <button
+              onClick={onToggleVoiceRhythm}
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all whitespace-nowrap ${
+                settings.voiceTracking && settings.voiceScrollMode === 'rhythm'
+                  ? 'bg-teal-600 text-white shadow-lg shadow-teal-500/30'
+                  : 'bg-gray-800 text-gray-200 hover:bg-gray-700'
+              }`}
+              title="말소리 리듬 모드: 단어 오인식·점프 없이 목소리가 들리면 설정 속도로 부드럽게 올라가고 말을 멈추면 자동 정지합니다"
+            >
+              <Activity className="w-5 h-5" />
+              <span>
+                말소리 리듬 {settings.voiceTracking && settings.voiceScrollMode === 'rhythm' ? 'ON' : 'OFF'}
+              </span>
+            </button>
+          )}
 
           <div className="w-px h-6 bg-gray-700"></div>
 

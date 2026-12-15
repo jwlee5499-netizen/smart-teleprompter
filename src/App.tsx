@@ -56,6 +56,7 @@ const DEFAULT_SETTINGS: PrompterSettings = {
   showTimer: true,
   showProgressBar: true,
   voiceTracking: true,
+  voiceScrollMode: 'word',
   voiceLanguage: 'ko-KR',
   guidePosition: 35,
 };
@@ -144,6 +145,7 @@ export function App() {
             ),
             scrollSpeed: clamp(merged.scrollSpeed, 5, 100, DEFAULT_SETTINGS.scrollSpeed),
             guidePosition: clamp(merged.guidePosition, 15, 65, DEFAULT_SETTINGS.guidePosition),
+            voiceScrollMode: merged.voiceScrollMode === 'rhythm' ? 'rhythm' : 'word',
           };
         }
       }
@@ -453,10 +455,11 @@ export function App() {
     return () => clearTimeout(timer);
   }, [scripts, cloudConfig.token, cloudConfig.autoSync]);
 
-  // Timer effect (실제 발화가 시작되었거나 수동 스크롤 재생 중일 때 카운트)
+  // Timer effect (실제 발화가 시작되었거나 말소리 리듬/수동 스크롤 재생 중일 때 카운트)
   useEffect(() => {
     let interval: NodeJS.Timeout | null = null;
-    if (isPlaying && mode === 'prompt' && (!settings.voiceTracking || hasSpokenStarted)) {
+    const rhythmActive = settings.voiceTracking && settings.voiceScrollMode === 'rhythm';
+    if (isPlaying && mode === 'prompt' && (!settings.voiceTracking || rhythmActive || hasSpokenStarted)) {
       interval = setInterval(() => {
         setElapsedSeconds((prev) => prev + 1);
       }, 1000);
@@ -464,7 +467,7 @@ export function App() {
     return () => {
       if (interval) clearInterval(interval);
     };
-  }, [isPlaying, mode, settings.voiceTracking, hasSpokenStarted]);
+  }, [isPlaying, mode, settings.voiceTracking, settings.voiceScrollMode, hasSpokenStarted]);
 
   // Initialize SpeechTracker
   useEffect(() => {
@@ -654,18 +657,38 @@ export function App() {
     );
   }, [tokens]);
 
-  // Start / Stop speech recognition based on isPlaying & voiceTracking
+  // 말소리 리듬 모드(VAD 전용) 시작: Chrome STT 없이 로컬 마이크 볼륨 대역만 단독 구동
+  const startRhythmListening = useCallback(() => {
+    const tracker = speechTrackerRef.current;
+    if (!tracker) return;
+    setSpeechError(null);
+    void tracker.startMeterOnly(
+      (error: string) => {
+        setSpeechError(error);
+      },
+      (listening: boolean) => {
+        setIsListening(listening);
+      }
+    );
+  }, []);
+
+  // Start / Stop speech recognition or VAD rhythm meter based on mode, isPlaying & voiceTracking
+  const isRhythmMode = (settings.voiceScrollMode || 'word') === 'rhythm';
   useEffect(() => {
     const tracker = speechTrackerRef.current;
     if (!tracker) return;
 
     if (mode === 'prompt' && isPlaying && settings.voiceTracking) {
-      startListening();
+      if (isRhythmMode) {
+        startRhythmListening();
+      } else {
+        startListening();
+      }
     } else {
       tracker.stop();
       setIsListening(false);
     }
-  }, [mode, isPlaying, settings.voiceTracking, startListening]);
+  }, [mode, isPlaying, settings.voiceTracking, isRhythmMode, startListening, startRhythmListening]);
 
   // Handlers
   const handleTogglePlay = useCallback(() => {
@@ -734,8 +757,25 @@ export function App() {
     setSettings((prev) => ({ ...prev, ...newSettings }));
   }, []);
 
+  // 기존 [음성 동조 ON/OFF] 버튼: 말소리 리듬 모드에서 누르면 단어 동조 모드로 전환, 그 외엔 기존과 100% 동일하게 토글
   const handleToggleVoiceTracking = useCallback(() => {
-    setSettings((prev) => ({ ...prev, voiceTracking: !prev.voiceTracking }));
+    setSettings((prev) => {
+      if (prev.voiceTracking && prev.voiceScrollMode === 'rhythm') {
+        return { ...prev, voiceTracking: true, voiceScrollMode: 'word' };
+      }
+      return { ...prev, voiceTracking: !prev.voiceTracking, voiceScrollMode: 'word' };
+    });
+  }, []);
+
+  // 신규 [말소리 리듬] 전용 버튼: 1클릭으로 VAD 리듬 모드 ON/OFF (기존 음성 동조는 그대로 유지!)
+  const handleToggleVoiceRhythm = useCallback(() => {
+    setSettings((prev) => {
+      const currentlyRhythm = prev.voiceTracking && prev.voiceScrollMode === 'rhythm';
+      if (currentlyRhythm) {
+        return { ...prev, voiceTracking: false, voiceScrollMode: 'word' };
+      }
+      return { ...prev, voiceTracking: true, voiceScrollMode: 'rhythm' };
+    });
   }, []);
 
   // 마우스로 특정 문장을 클릭하거나 휠로 위치를 지정했을 때 호출 (클릭한 문장을 읽는 위치에 올리고 강사가 말할 때까지 대기)
@@ -1012,8 +1052,9 @@ export function App() {
             progressPercent={progressPercent}
             isListening={isListening}
             onToggleVoiceTracking={handleToggleVoiceTracking}
+            onToggleVoiceRhythm={handleToggleVoiceRhythm}
             speechError={speechError}
-            onRetryMic={startListening}
+            onRetryMic={isRhythmMode ? startRhythmListening : startListening}
             onRewindLine={handleRewindLine}
             onAdvanceLine={handleAdvanceLine}
             hasSpokenStarted={hasSpokenStarted}

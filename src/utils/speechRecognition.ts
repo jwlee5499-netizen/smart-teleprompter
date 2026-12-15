@@ -4,6 +4,7 @@ export const globalAudioState = {
   volume: 0,
   lastVoiceTime: 0,
   lastLoudVoiceTime: 0,
+  isVoiceActive: false,
   lastTranscript: '',
   lastTranscriptTime: 0,
   matchStatus: 'idle' as 'idle' | 'matched' | 'searching' | 'resyncing',
@@ -3677,6 +3678,7 @@ export class SpeechTracker {
 
   private cleanupAudioMeter() {
     globalAudioState.volume = 0;
+    globalAudioState.isVoiceActive = false;
 
     if (this.volumeIntervalId) {
       clearInterval(this.volumeIntervalId);
@@ -3698,7 +3700,11 @@ export class SpeechTracker {
     this.analyser = null;
   }
 
-  public async startAudioMeter(onVolume?: (vol: number) => void, sessionId?: number): Promise<boolean> {
+  public async startAudioMeter(
+    onVolume?: (vol: number) => void,
+    sessionId?: number,
+    sampleIntervalMs: number = 100
+  ): Promise<boolean> {
     this.onVolumeChangeCallback = onVolume;
     this.cleanupAudioMeter();
 
@@ -3781,22 +3787,24 @@ export class SpeechTracker {
             // 실제 화자 발화 판정: 주변 소음 기준선보다 뚜렷하게 큰 음성이 들어올 때만 누적
             const loudNow = performance.now();
             const speechThreshold = Math.max(18, this.noiseFloor + 12);
-            const glideVoiceThreshold = Math.max(15, this.noiseFloor + 9);
-            if (vol >= glideVoiceThreshold) {
+            const glideVoiceThreshold = Math.max(14, this.noiseFloor + 8);
+            const isSpeakingNow = vol >= glideVoiceThreshold;
+            globalAudioState.isVoiceActive = isSpeakingNow;
+            if (isSpeakingNow) {
               globalAudioState.lastVoiceTime = loudNow;
               globalAudioState.lastLoudVoiceTime = loudNow;
             }
             if (vol >= speechThreshold) {
-              this.activeVoiceWindowMs = Math.min(10000, this.activeVoiceWindowMs + 100);
+              this.activeVoiceWindowMs = Math.min(10000, this.activeVoiceWindowMs + sampleIntervalMs);
             } else {
-              this.activeVoiceWindowMs = Math.max(0, this.activeVoiceWindowMs - 80);
+              this.activeVoiceWindowMs = Math.max(0, this.activeVoiceWindowMs - Math.round(sampleIntervalMs * 0.8));
             }
 
             if (this.onVolumeChangeCallback && vol !== lastReportedVol) {
               lastReportedVol = vol;
               this.onVolumeChangeCallback(vol);
             }
-          }, 100);
+          }, sampleIntervalMs);
         }
         return true;
       }
@@ -3862,6 +3870,49 @@ export class SpeechTracker {
     this.launchFreshRecognition(true);
     // 2. 좀비 멈춤 / 무응답 자동 복구 워치독 가동
     this.startWatchdog();
+  }
+
+  /**
+   * 말소리 리듬 모드 (VAD 전용):
+   * Chrome Web Speech API를 전혀 사용하지 않고 순수 로컬 마이크 음성 대역(350Hz~3.5kHz) +
+   * 적응형 주변 소음 기준선만 구동합니다. 인터넷 끊김·오타·오점프·좀비 멈춤이 0%입니다.
+   */
+  public async startMeterOnly(
+    onError?: (err: string) => void,
+    onStateChange?: (isListening: boolean) => void,
+    onVolume?: (vol: number) => void
+  ) {
+    const sessionId = ++this.startSessionId;
+    this.stopWatchdog();
+    if (this.restartTimerId) {
+      clearTimeout(this.restartTimerId);
+      this.restartTimerId = null;
+    }
+    this.disposeRecognitionInstance();
+
+    this.onResultCallback = undefined;
+    this.onErrorCallback = onError;
+    this.onStateChangeCallback = onStateChange;
+    this.onVolumeChangeCallback = onVolume;
+    this.isListeningRequested = true;
+    this.disableAudioMeterForSession = false;
+    this.audioMeterStartedForSession = sessionId;
+    this.hasNoiseFloorSample = false;
+    this.noiseFloor = 10;
+    this.activeVoiceWindowMs = 0;
+    globalAudioState.lastTranscript = '';
+    globalAudioState.lastLoudVoiceTime = 0;
+    globalAudioState.isVoiceActive = false;
+    globalAudioState.matchStatus = 'idle';
+    globalAudioState.noiseFloor = 0;
+
+    const ok = await this.startAudioMeter(onVolume, sessionId, 60);
+    if (!this.isListeningRequested || sessionId !== this.startSessionId) {
+      return;
+    }
+    if (this.onStateChangeCallback) {
+      this.onStateChangeCallback(ok);
+    }
   }
 
   public clearContextTail() {
