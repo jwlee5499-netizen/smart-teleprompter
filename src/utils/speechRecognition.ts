@@ -2843,21 +2843,28 @@ export function findMatchingTokenIndex(
     if (!isSkippableToken(tokens[i])) remainingSpokenInCurrent++;
   }
 
-  // 이미 읽은 현재 문장 앞부분 어절 판별 (반복어 오점프 차단 기준선)
+  // 이미 읽은 최근 구간(직전 문장 꼬리 포함 최대 14 발화 어절 ~ startIdx) 판별
+  // ★ Chrome interim 문자열은 새 문장 첫 단어(예: "2001년") 앞에 직전 문장 전체("빌 캠벨과 구글의 관계는...")를
+  //   그대로 붙여서 보내므로, 직전 14어절까지 이미 읽은 단어로 인식해야 2문장 아래 "캠벨은 구글을"로 오점프하는 현상을 100% 차단합니다!
+  const recentReadTokens: WordToken[] = [];
+  for (let i = startIdx; i >= 0 && recentReadTokens.length < 14; i--) {
+    if (isSkippableToken(tokens[i])) continue;
+    recentReadTokens.push(tokens[i]);
+  }
   const isWordInCurrentAlreadyRead = (word: string): boolean => {
     if (!word) return false;
-    for (let i = currentSentenceStart; i <= startIdx; i++) {
-      if (isSkippableToken(tokens[i])) continue;
+    for (let i = 0; i < recentReadTokens.length; i++) {
+      const tok = recentReadTokens[i];
       if (word.length === 1) {
-        if (tokens[i].cleanWord === word) return true;
-      } else if (isTokenMatch(tokens[i], word)) {
+        if (tok.cleanWord === word) return true;
+      } else if (isTokenMatch(tok, word)) {
         return true;
       }
     }
     return false;
   };
 
-  // 3. 통합 전방 탐색 창 구성 (사각지대 0%! 현재 문장 이미 읽은 구간 ~ 전방 36/90/전체 발화 어절)
+  // 3. 통합 전방 탐색 창 구성 (사각지대 0%! 직전 12 발화 어절 앵커 ~ 전방 36/90/전체 발화 어절)
   const forwardSpokenBudget =
     missedStreak < 2 ? 36 : missedStreak < 4 ? 90 : Math.min(400, tokens.length);
 
@@ -2865,8 +2872,16 @@ export function findMatchingTokenIndex(
   const candSentDelta: number[] = [];
   let startCandPos = -1;
 
-  // 앵커 구간 (currentSentenceStart .. startIdx): 방금 읽은 단어가 재전송/확정된 것인지 비교하는 기준선
-  for (let i = currentSentenceStart; i <= startIdx; i++) {
+  // 앵커 구간: 현재 문장 앞부분 + 직전 문장 최근 12 발화 어절까지 포함하여
+  // Chrome이 직전 문장을 앞에 붙여 보낼 때("빌 캠벨과 구글의 ... 2001년") 앵커 체인 점수가 압도적으로 이기게 합니다!
+  let anchorFloor = currentSentenceStart;
+  let extraBack = 0;
+  for (let i = startIdx - 1; i >= 0 && extraBack < 12; i--) {
+    if (isSkippableToken(tokens[i])) continue;
+    if (i < anchorFloor) anchorFloor = i;
+    extraBack++;
+  }
+  for (let i = anchorFloor; i <= startIdx; i++) {
     if (isSkippableToken(tokens[i])) continue;
     if (i === startIdx) startCandPos = candIndices.length;
     candIndices.push(i);
@@ -2879,15 +2894,33 @@ export function findMatchingTokenIndex(
   }
 
   // 전방 구간 (startIdx + 1 .. budget): 실제 발화 문장 증가 수(dSent)를 정확히 추적
+  // (현재 문장이 끝난 직후 1어절짜리 짧은 브릿지 문장 "한기용입니다." / "반갑습니다."는 다음 문장 진입을 막지 않도록 dSent=1로 연결)
   let forwardAdded = 0;
   let lastSeenSent = currentSentenceIdx;
   let dSentAcc = 0;
+  let firstNextSentSpokenCount = 0;
+  let firstNextSentId = -1;
   for (let i = startIdx + 1; i < tokens.length && forwardAdded < forwardSpokenBudget; i++) {
     const tok = tokens[i];
     if (isSkippableToken(tok)) continue;
     if (tok.sentenceIndex > lastSeenSent) {
-      dSentAcc++;
-      lastSeenSent = tok.sentenceIndex;
+      if (
+        remainingSpokenInCurrent === 0 &&
+        dSentAcc === 1 &&
+        firstNextSentSpokenCount === 1
+      ) {
+        // 1어절 짧은 브릿지 문장(예: "한기용입니다.") 통과 시 다음 문장도 dSent=1 유지
+        lastSeenSent = tok.sentenceIndex;
+      } else {
+        dSentAcc++;
+        lastSeenSent = tok.sentenceIndex;
+        if (dSentAcc === 1 && firstNextSentId === -1) {
+          firstNextSentId = tok.sentenceIndex;
+        }
+      }
+    }
+    if (tok.sentenceIndex === firstNextSentId) {
+      firstNextSentSpokenCount++;
     }
     candIndices.push(i);
     candSentDelta.push(dSentAcc);
@@ -3098,7 +3131,11 @@ export function findMatchingTokenIndex(
     for (let c = 0; c <= startCandPos; c++) {
       const sc = dpScore[rowOff + c];
       if (sc > 0) {
-        const adj = sc - recencyPen;
+        // 직전 문장(currentSentenceStart 이전)에 단독으로 끝나는 앵커에는 미세 감쇠(-0.14)를 두어,
+        // "안녕하세요.(L32) → 부탁드립니다.(L33) → 안녕하세요!(L34)"처럼 다음 문장 첫 단어가 2문장 전 단어와 같을 때
+        // 정상적으로 다음 문장으로 진입하되, 현재 문장(2001년)까지 이어진 앵커 체인은 100% 보존합니다!
+        const prevSentDecay = candIndices[c] < currentSentenceStart ? 0.14 : 0;
+        const adj = sc - recencyPen - prevSentDecay;
         if (adj > bestAnchorScore) bestAnchorScore = adj;
       }
     }
@@ -3210,11 +3247,18 @@ export function findMatchingTokenIndex(
       }
     } else if (dSent === 2) {
       // [2문장 앞 — 의역/애드리브/STT 지연 후 빠른 문맥 합류!]
+      // ★ 직전 문장 꼬리("빌 캠벨과 구글의...")가 2문장 뒤("캠벨은 구글을")로 오점프하지 않도록
+      //   반드시 ① 최근 발화 후반부(localS >= S - 5)를 포함하고, ② 이미 읽은 최근 14어절에 없는
+      //   신선한 핵심어 2개+가 앵커 점수를 명확히 이길 때만 허용!
       zoneLabel = 'Z2-CTX';
       const strongContext =
         (localMatched >= 3 && localFresh >= 2 && localRaw >= 2.25) ||
         (localMatched >= 2 && localLongFresh >= 2 && localRaw >= 2.20);
-      if (strongContext && localRecencyAdj > bestAnchorScore + 0.45) {
+      if (
+        strongContext &&
+        localS >= S - 5 &&
+        localRecencyAdj > bestAnchorScore + 0.45
+      ) {
         passed = true;
         distBonus = -0.75 - Math.min(0.4, spokenDist * 0.015);
       }
@@ -3226,6 +3270,7 @@ export function findMatchingTokenIndex(
         localMatched >= 3 &&
         localFresh >= 2 &&
         localRaw >= 3.0 &&
+        localS >= S - 5 &&
         localRecencyAdj > bestAnchorScore + 0.75
       ) {
         passed = true;
