@@ -9,6 +9,7 @@ export const globalAudioState = {
   lastMatchZone: 'NONE' as string,
   srRunning: false,
   srRecoveries: 0,
+  noiseFloor: 0,
   debugLog: [] as string[],
   debugHeaderCount: 0,
   debugScriptLines: [] as ScriptLine[],
@@ -98,7 +99,7 @@ export function getVoiceDebugLogText(): string {
     globalAudioState.lastTranscriptTime > 0
       ? `${Math.round(now - globalAudioState.lastTranscriptTime)}ms ago`
       : 'never';
-  const statusLine = `status: srRunning=${globalAudioState.srRunning}, srRecoveries=${globalAudioState.srRecoveries}, vol=${globalAudioState.volume}, lastTranscript=${lastTrAgo}`;
+  const statusLine = `status: srRunning=${globalAudioState.srRunning}, srRecoveries=${globalAudioState.srRecoveries}, vol=${globalAudioState.volume}, floor=${Math.round(globalAudioState.noiseFloor)}, lastTranscript=${lastTrAgo}`;
 
   return [...headerPart, statusLine, ...contextLines, '--- Events ---', ...eventPart].join('\n');
 }
@@ -3416,14 +3417,18 @@ export class SpeechTracker {
   private analyser: AnalyserNode | null = null;
   private microphoneStream: MediaStream | null = null;
   private audioMeterStartedForSession: number = -1;
+  private disableAudioMeterForSession: boolean = false;
   private volumeIntervalId: ReturnType<typeof setInterval> | null = null;
   private watchdogIntervalId: ReturnType<typeof setInterval> | null = null;
   private restartTimerId: ReturnType<typeof setTimeout> | null = null;
-  private restartBackoffMs: number = 160;
+  private restartBackoffMs: number = 260;
+  private consecutiveWatchdogRestarts: number = 0;
   private lastStartAttemptTime: number = 0;
   private lastResultTime: number = 0;
   private lastInterimWasUnfinalized: boolean = false;
   private activeVoiceWindowMs: number = 0;
+  private noiseFloor: number = 12;
+  private hasNoiseFloorSample: boolean = false;
   private lastInterimTranscript: string = '';
   private lastInterimEmitTime: number = 0;
   private lastFinalTailWords: string[] = [];
@@ -3445,7 +3450,8 @@ export class SpeechTracker {
     pushVoiceDebugLog(`[${tsShort}][${tag}]${detail ? ' ' + detail : ''}`);
   }
 
-  private disposeRecognitionInstance() {
+  private disposeRecognitionInstance(): boolean {
+    const hadInstance = this.recognition !== null;
     this.recognitionInstanceId++;
     this.isRecognitionRunning = false;
     globalAudioState.srRunning = false;
@@ -3460,6 +3466,7 @@ export class SpeechTracker {
         old.abort();
       } catch (e) {}
     }
+    return hadInstance;
   }
 
   private scheduleRestart(delayMs?: number) {
@@ -3472,12 +3479,38 @@ export class SpeechTracker {
     this.restartTimerId = setTimeout(() => {
       this.restartTimerId = null;
       if (this.isListeningRequested) {
-        this.launchFreshRecognition();
+        this.launchFreshRecognition(false);
       }
     }, wait);
   }
 
-  private launchFreshRecognition() {
+  /**
+   * 기존 인스턴스가 살아있다면 abort() 후 350ms 쿨다운을 거쳐 새 인스턴스를 기동합니다.
+   * (Chromium SpeechRecognitionManagerImpl에 0ms 간격으로 abort()+start()를 쏘면 오디오 캡처가 겹쳐 영구 먹통되는 현상 차단)
+   */
+  private triggerSafeRecovery(releaseAudioMeter: boolean) {
+    if (!this.isListeningRequested) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.lastStartAttemptTime = now;
+    this.activeVoiceWindowMs = 0;
+    this.lastInterimWasUnfinalized = false;
+
+    if (releaseAudioMeter) {
+      // Windows 마이크 장치 경합을 원천 차단하기 위해 기존 getUserMedia 스트림을 해제한 뒤 SpeechRecognition이 마이크를 최우선 재확보하도록 함
+      this.cleanupAudioMeter();
+      this.audioMeterStartedForSession = -1;
+      if (this.consecutiveWatchdogRestarts >= 2) {
+        // 2회 연속 복구에서도 무응답이면 이 세션 동안 보조 오디오 미터를 꺼서 음성인식에 마이크 단독 제어권 보장
+        this.disableAudioMeterForSession = true;
+        this.logSr('SR_METER_DISABLED', 'exclusive mic mode for SpeechRecognition');
+      }
+    }
+
+    this.disposeRecognitionInstance();
+    this.scheduleRestart(360);
+  }
+
+  private launchFreshRecognition(allowAsyncCooldown: boolean = true) {
     if (!this.isListeningRequested || !this.SpeechRecCtor) return;
 
     if (this.restartTimerId) {
@@ -3485,8 +3518,14 @@ export class SpeechTracker {
       this.restartTimerId = null;
     }
 
-    // 이전 인스턴스의 지연 onend/onerror가 새 세션을 방해하지 않도록 완전 폐기 후 새 인스턴스 생성
-    this.disposeRecognitionInstance();
+    // 이전 인스턴스가 아직 열려 있는 상태에서 호출되면 0ms 충돌을 막기 위해 abort 후 350ms 뒤 기동
+    const hadPrevious = this.disposeRecognitionInstance();
+    if (hadPrevious && allowAsyncCooldown) {
+      this.lastStartAttemptTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.scheduleRestart(350);
+      return;
+    }
+
     const recId = this.recognitionInstanceId;
     const activeSessionId = this.startSessionId;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -3507,7 +3546,7 @@ export class SpeechTracker {
         if (recId !== this.recognitionInstanceId || !this.isListeningRequested) return;
         this.isRecognitionRunning = true;
         globalAudioState.srRunning = true;
-        this.restartBackoffMs = 160;
+        this.restartBackoffMs = 260;
         const startNow = performance.now();
         this.lastStartAttemptTime = startNow;
         this.logSr('SR_START', `lang=${this.language}`);
@@ -3515,7 +3554,7 @@ export class SpeechTracker {
           this.onStateChangeCallback(true);
         }
         // 음성인식이 마이크를 우선 확보한 직후 경량 오디오 미터를 병렬 가동 (Windows WASAPI 충돌 및 권한 경합 차단)
-        if (this.audioMeterStartedForSession !== activeSessionId) {
+        if (!this.disableAudioMeterForSession && this.audioMeterStartedForSession !== activeSessionId) {
           this.audioMeterStartedForSession = activeSessionId;
           void this.startAudioMeter(this.onVolumeChangeCallback, activeSessionId);
         }
@@ -3561,6 +3600,7 @@ export class SpeechTracker {
         this.lastResultTime = nowResult;
         this.lastInterimWasUnfinalized = !isFinal;
         this.activeVoiceWindowMs = 0;
+        this.consecutiveWatchdogRestarts = 0;
 
         // 장시간 발화로 한 문장이 지나치게 길어져도 최근 14어절만 매칭에 사용해 O(1) 처리 유지
         const rawWords = rawTranscript.split(/\s+/).filter(Boolean);
@@ -3641,7 +3681,7 @@ export class SpeechTracker {
           }
         } else if (errCode === 'network') {
           // 네트워크 일시 오류 시 잠시 여유를 두고 신선한 인스턴스로 자동 복구
-          this.restartBackoffMs = Math.min(1500, Math.max(500, this.restartBackoffMs * 2));
+          this.restartBackoffMs = Math.min(2500, Math.max(600, this.restartBackoffMs * 2));
         }
 
         if (this.onErrorCallback) {
@@ -3670,7 +3710,7 @@ export class SpeechTracker {
       globalAudioState.srRunning = false;
       this.logSr('SR_START_ERR', e?.name || e?.message || 'unknown');
       // 절대 조용히 죽지 않고 지수 백오프로 새 인스턴스 재시도!
-      this.restartBackoffMs = Math.min(1500, this.restartBackoffMs * 2);
+      this.restartBackoffMs = Math.min(2500, this.restartBackoffMs * 2);
       this.scheduleRestart(this.restartBackoffMs);
     }
   }
@@ -3687,40 +3727,56 @@ export class SpeechTracker {
       const sinceStart = now - this.lastStartAttemptTime;
       const sinceResult = this.lastResultTime > 0 ? now - this.lastResultTime : sinceStart;
 
+      // 연속 복구 횟수에 따라 쿨다운을 점진적으로 늘려 4초 무한 재시작 루프를 물리적으로 차단!
+      // 0회: 6s -> 1회: 10s -> 2회: 15s -> 3회+: 22s
+      const zombieCooldownMs =
+        this.consecutiveWatchdogRestarts === 0
+          ? 5800
+          : this.consecutiveWatchdogRestarts === 1
+          ? 10000
+          : this.consecutiveWatchdogRestarts === 2
+          ? 15000
+          : 22000;
+
       // 1) 재시작 타이머도 없고 인식도 꺼져 있는 고아 상태 자동 복구
-      if (!this.isRecognitionRunning && !this.restartTimerId && sinceStart >= 1300) {
+      if (!this.isRecognitionRunning && !this.restartTimerId && sinceStart >= 1800) {
         globalAudioState.srRecoveries++;
+        this.consecutiveWatchdogRestarts++;
         this.logSr('SR_WATCHDOG_DEAD', `sinceStart=${Math.round(sinceStart)}ms`);
-        this.launchFreshRecognition();
+        this.triggerSafeRecovery(this.consecutiveWatchdogRestarts >= 2);
         return;
       }
 
-      // 2) 마이크에서 실제 화자 음성이 2.2초 이상 계속 들어오는데 Chrome이 3.2초 이상 결과를 안 주는 '좀비 멈춤' 자동 복구
+      // 2) 주변 소음(noiseFloor)보다 뚜렷하게 큰 실제 발화가 3.0초 이상 누적되었는데도
+      //    5.8초 이상 인식 결과가 전혀 없을 때만 '좀비 멈춤'으로 판정하고 안전 쿨다운(360ms) + 마이크 해제 후 복구
       if (
         this.isRecognitionRunning &&
-        this.activeVoiceWindowMs >= 2200 &&
-        sinceResult >= 3200 &&
-        sinceStart >= 3500
+        this.activeVoiceWindowMs >= 3000 &&
+        sinceResult >= zombieCooldownMs &&
+        sinceStart >= zombieCooldownMs
       ) {
         globalAudioState.srRecoveries++;
+        this.consecutiveWatchdogRestarts++;
         this.logSr(
           'SR_WATCHDOG_ZOMBIE',
-          `vol=${globalAudioState.volume} voiceMs=${Math.round(this.activeVoiceWindowMs)} sinceRes=${Math.round(sinceResult)}ms`
+          `vol=${globalAudioState.volume} floor=${Math.round(this.noiseFloor)} voiceMs=${Math.round(this.activeVoiceWindowMs)} sinceRes=${Math.round(sinceResult)}ms retry=${this.consecutiveWatchdogRestarts}`
         );
-        this.launchFreshRecognition();
+        this.triggerSafeRecovery(true);
         return;
       }
 
-      // 3) 오디오 미터가 없는 환경에서도 interim만 뱉고 4.5초 이상 멈춘 경우 자동 복구
+      // 3) interim만 내보내고 8초 이상 최종 확정(isFinal)도 갱신도 없이 멈춘 경우 자동 복구
+      const staleInterimCooldownMs = Math.max(8000, zombieCooldownMs);
       if (
         this.isRecognitionRunning &&
         this.lastInterimWasUnfinalized &&
-        sinceResult >= 4500 &&
-        sinceStart >= 4500
+        sinceResult >= staleInterimCooldownMs &&
+        sinceStart >= staleInterimCooldownMs
       ) {
         globalAudioState.srRecoveries++;
+        this.consecutiveWatchdogRestarts++;
         this.logSr('SR_WATCHDOG_STALE_INTERIM', `sinceRes=${Math.round(sinceResult)}ms`);
-        this.launchFreshRecognition();
+        this.triggerSafeRecovery(true);
       }
     }, 500);
   }
@@ -3741,7 +3797,7 @@ export class SpeechTracker {
     if (this.language === lang) return;
     this.language = lang;
     if (this.isListeningRequested) {
-      this.launchFreshRecognition();
+      this.triggerSafeRecovery(false);
     }
   }
 
@@ -3815,7 +3871,8 @@ export class SpeechTracker {
           const dataArray = new Uint8Array(analyser.frequencyBinCount);
           let lastReportedVol = 0;
 
-          // 60~144Hz rAF 대신 10Hz(100ms) 경량 인터벌로 FFT를 측정해 메인 스레드 CPU 부하 85%+ 절감
+          // 60~144Hz rAF 대신 10Hz(100ms) 경량 인터벌로 사람 음성 대역(약 350Hz~3.5kHz) 중심 FFT 측정
+          // -> PC 팬 소음/저주파 험(0~300Hz)에 의한 워치독 오작동을 원천 차단!
           this.volumeIntervalId = setInterval(() => {
             if (!this.analyser || !this.isListeningRequested) {
               if (this.volumeIntervalId) {
@@ -3826,19 +3883,34 @@ export class SpeechTracker {
             }
 
             this.analyser.getByteFrequencyData(dataArray);
+            const binStart = Math.min(2, dataArray.length - 1);
+            const binEnd = Math.min(22, dataArray.length);
             let sum = 0;
-            for (let i = 0; i < dataArray.length; i++) {
+            for (let i = binStart; i < binEnd; i++) {
               sum += dataArray[i];
             }
-            const average = sum / dataArray.length;
+            const average = sum / Math.max(1, binEnd - binStart);
             const vol = Math.min(100, Math.round((average / 128) * 100));
 
+            // 적응형 주변 소음 기준선(Adaptive Noise Floor) 추적
+            if (!this.hasNoiseFloorSample) {
+              this.noiseFloor = Math.min(45, vol);
+              this.hasNoiseFloorSample = true;
+            } else if (vol < this.noiseFloor) {
+              this.noiseFloor = this.noiseFloor * 0.88 + vol * 0.12;
+            } else if (vol <= this.noiseFloor + 10) {
+              this.noiseFloor = Math.min(45, this.noiseFloor * 0.98 + vol * 0.02);
+            }
+            globalAudioState.noiseFloor = this.noiseFloor;
             globalAudioState.volume = vol;
-            if (vol >= 6) {
+
+            // 실제 화자 발화 판정: 주변 소음 기준선보다 뚜렷하게 큰 음성이 들어올 때만 누적
+            const speechThreshold = Math.max(18, this.noiseFloor + 12);
+            if (vol >= speechThreshold) {
               globalAudioState.lastVoiceTime = performance.now();
               this.activeVoiceWindowMs = Math.min(10000, this.activeVoiceWindowMs + 100);
             } else {
-              this.activeVoiceWindowMs = Math.max(0, this.activeVoiceWindowMs - 50);
+              this.activeVoiceWindowMs = Math.max(0, this.activeVoiceWindowMs - 80);
             }
 
             if (this.onVolumeChangeCallback && vol !== lastReportedVol) {
@@ -3889,7 +3961,12 @@ export class SpeechTracker {
     this.onStateChangeCallback = onStateChange;
     this.onVolumeChangeCallback = onVolume;
     this.isListeningRequested = true;
-    this.restartBackoffMs = 160;
+    this.disableAudioMeterForSession = false;
+    this.audioMeterStartedForSession = -1;
+    this.restartBackoffMs = 260;
+    this.consecutiveWatchdogRestarts = 0;
+    this.hasNoiseFloorSample = false;
+    this.noiseFloor = 12;
     this.lastInterimTranscript = '';
     this.lastInterimEmitTime = 0;
     this.lastFinalTailWords = [];
@@ -3900,9 +3977,10 @@ export class SpeechTracker {
     globalAudioState.lastTranscript = '';
     globalAudioState.matchStatus = 'idle';
     globalAudioState.srRecoveries = 0;
+    globalAudioState.noiseFloor = 0;
 
     // 1. SpeechRecognition을 최우선으로 즉시 시작 (getUserMedia 대기 없이 마이크 우선 확보)
-    this.launchFreshRecognition();
+    this.launchFreshRecognition(true);
     // 2. 좀비 멈춤 / 무응답 자동 복구 워치독 가동
     this.startWatchdog();
   }
@@ -3916,6 +3994,8 @@ export class SpeechTracker {
     this.startSessionId++;
     this.isListeningRequested = false;
     this.audioMeterStartedForSession = -1;
+    this.disableAudioMeterForSession = false;
+    this.consecutiveWatchdogRestarts = 0;
     this.lastInterimTranscript = '';
     this.lastFinalTailWords = [];
     this.lastInterimWasUnfinalized = false;
