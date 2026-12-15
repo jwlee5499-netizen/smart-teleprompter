@@ -51,6 +51,7 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [libraryGistId, setLibraryGistId] = useState<string | null>(null);
+  const [backupGistId, setBackupGistId] = useState<string | null>(null);
   const [files, setFiles] = useState<CloudLibraryFileMeta[]>([]);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState('');
@@ -73,8 +74,13 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
     setIsLoadingList(true);
     setStatusBanner(null);
     try {
-      const res = await listCloudLibraryFiles(tk, resetGistId ? null : libraryGistId);
+      const res = await listCloudLibraryFiles(
+        tk,
+        resetGistId ? null : libraryGistId,
+        resetGistId ? null : backupGistId
+      );
       setLibraryGistId(res.gistId);
+      setBackupGistId(res.backupGistId);
       setFiles(res.files);
       setSelectedKeys((prev) => {
         const valid = new Set(res.files.map((f) => f.fileKey));
@@ -92,19 +98,22 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
   };
 
   useEffect(() => {
-    setLibraryGistId(null);
-    setFiles([]);
-    setSelectedKeys(new Set());
+    if (!cloudConfig.token || !cloudConfig.token.trim()) {
+      setLibraryGistId(null);
+      setBackupGistId(null);
+      setFiles([]);
+      setSelectedKeys(new Set());
+    }
   }, [cloudConfig.token]);
 
   useEffect(() => {
     if (!isOpen) return;
-    setStatusBanner(null);
     setSelectedKeys(new Set());
     if (isConnected) {
-      fetchList();
+      // 모달을 열거나 토큰이 새로 연결될 때마다 최신 목록을 서버에서 직접 재탐색
+      fetchList(cloudConfig.token, true);
     }
-  }, [isOpen, isConnected]);
+  }, [isOpen, cloudConfig.token]);
 
   const filteredFiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -150,7 +159,6 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
       onUpdateCloudConfig({ token: clean, username });
       setTokenInput('');
       setStatusBanner({ type: 'success', text: `GitHub 계정(${username})에 연결되었습니다.` });
-      await fetchList(clean, true);
     } catch (err: any) {
       setStatusBanner({ type: 'error', text: err?.message || 'GitHub 연결에 실패했습니다.' });
     } finally {
@@ -180,8 +188,14 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
         });
       }
 
-      const res = await uploadFilesToCloudLibrary(cloudConfig.token, uploadInputs, libraryGistId);
+      const res = await uploadFilesToCloudLibrary(
+        cloudConfig.token,
+        uploadInputs,
+        libraryGistId,
+        backupGistId
+      );
       setLibraryGistId(res.gistId);
+      setBackupGistId(res.backupGistId);
       setFiles(res.files);
       setStatusBanner({
         type: 'success',
@@ -213,9 +227,11 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
             minSpeakerCount: activeScript.minSpeakerCount,
           },
         ],
-        libraryGistId
+        libraryGistId,
+        backupGistId
       );
       setLibraryGistId(res.gistId);
+      setBackupGistId(res.backupGistId);
       setFiles(res.files);
       setStatusBanner({
         type: 'success',
@@ -229,14 +245,15 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
   };
 
   const handleLoadKeys = async (keysToLoad: string[]) => {
-    if (!libraryGistId || keysToLoad.length === 0) return;
+    if ((!libraryGistId && !backupGistId) || keysToLoad.length === 0) return;
     setLoadingFileKey(keysToLoad.length === 1 ? keysToLoad[0] : '__multi__');
     setStatusBanner(null);
     try {
       const loadedScripts = await downloadCloudLibraryFiles(
         cloudConfig.token,
         libraryGistId,
-        keysToLoad
+        keysToLoad,
+        backupGistId
       );
       onLoadSelectedScripts(loadedScripts);
       onNotifySuccess(
@@ -371,7 +388,7 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
             {isConnected && (
               <button
                 type="button"
-                onClick={() => fetchList()}
+                onClick={() => fetchList(cloudConfig.token, true)}
                 disabled={isLoadingList}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gray-800 hover:bg-gray-700 text-gray-200 text-sm font-bold transition-colors disabled:opacity-50"
                 title="클라우드 파일 목록 새로고침"
@@ -534,8 +551,10 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
                       ? '아직 업로드된 파일이 없습니다'
                       : '검색어와 일치하는 파일이 없습니다'}
                   </p>
-                  <p className="text-sm lg:text-base text-gray-500 mt-1.5">
-                    상단의 [원하는 파일 업로드] 버튼을 누르거나 대본 파일을 이 창에 끌어다 놓아 보세요.
+                  <p className="text-sm lg:text-base text-gray-500 mt-1.5 leading-relaxed">
+                    {files.length === 0
+                      ? '상단의 [원하는 파일 업로드] 버튼을 누르거나 대본 파일을 끌어다 놓아 보세요. 다른 PC에서 [동기화] 또는 [클라우드 파일함]에 저장한 대본도 같은 GitHub 계정 토큰이면 자동으로 표시됩니다.'
+                      : '다른 검색어로 다시 찾아보세요.'}
                   </p>
                 </div>
               ) : (
@@ -577,9 +596,15 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
                             <span className="truncate text-base lg:text-lg font-bold text-white">
                               {file.title}
                             </span>
-                            <span className="px-2 py-0.5 rounded-lg bg-gray-800 border border-gray-700 text-xs font-bold text-gray-300 flex-shrink-0">
-                              {getFileExtLabel(file.originalFileName)}
-                            </span>
+                            {file.source === 'backup' ? (
+                              <span className="px-2 py-0.5 rounded-lg bg-emerald-950/70 border border-emerald-500/40 text-xs font-bold text-emerald-300 flex-shrink-0">
+                                동기화 저장본
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-lg bg-gray-800 border border-gray-700 text-xs font-bold text-gray-300 flex-shrink-0">
+                                {getFileExtLabel(file.originalFileName)}
+                              </span>
+                            )}
                           </div>
                           <div className="text-sm text-gray-400 mt-0.5 flex items-center gap-2.5">
                             <span>{formatDate(file.uploadedAt)}</span>
@@ -607,15 +632,17 @@ export const CloudFileLibraryModal: React.FC<CloudFileLibraryModalProps> = ({
                           <span>{loadingFileKey === file.fileKey ? '불러오는 중...' : '불러오기'}</span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteOne(file)}
-                          disabled={isBusyLoading || isBusyDeleting}
-                          className="p-2.5 rounded-xl text-gray-400 hover:text-red-400 hover:bg-red-950/40 transition-colors disabled:opacity-50"
-                          title="클라우드에서 이 파일 삭제"
-                        >
-                          <Trash2 className="w-5 h-5" />
-                        </button>
+                        {file.source !== 'backup' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteOne(file)}
+                            disabled={isBusyLoading || isBusyDeleting}
+                            className="p-2.5 rounded-xl text-gray-400 hover:text-red-400 hover:bg-red-950/40 transition-colors disabled:opacity-50"
+                            title="클라우드에서 이 파일 삭제"
+                          >
+                            <Trash2 className="w-5 h-5" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
