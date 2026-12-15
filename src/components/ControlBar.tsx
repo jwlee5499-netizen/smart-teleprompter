@@ -101,7 +101,7 @@ const LiveSpeechHud: React.FC<{ active: boolean }> = React.memo(({ active }) => 
     snap.status === 'matched'
       ? '동조됨'
       : snap.status === 'resyncing'
-      ? '위치 재탐색'
+      ? '문맥 추적'
       : snap.status === 'searching'
       ? '탐색 중'
       : '대기';

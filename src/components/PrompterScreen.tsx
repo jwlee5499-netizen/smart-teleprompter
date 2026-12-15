@@ -266,12 +266,13 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
       const hasNextRow = nextRowStartIdx !== -1 && nextRowY > currentRowY;
       const hasNextSentence = nextSentenceY > currentRowY;
 
-      // [핵심 1: 지금 말하는 문장이 끝나면, 다음에 읽어야 할 문장(nextSentenceY)을 정확히 가이드라인 중앙에 배치하고 그 이상 절대 넘어가지 않음]
+      // [핵심 1: 지금 말하는 문장이 끝나면, 다음 읽어야 할 문장(nextSentenceY)을 가이드라인 중앙에 배치하되
+      //  발화가 이어지는 동안 급정거(0px/s)하지 않도록 부드러운 순항 여유(lh * 0.72)를 유지합니다]
       if (isAtSentenceEnd) {
         if (hasNextSentence) {
           return {
             confirmedY: nextSentenceY,
-            safeCeilingY: nextSentenceY,
+            safeCeilingY: nextSentenceY + lineHeightPx * 0.72,
           };
         }
         return {
@@ -280,21 +281,19 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
         };
       }
 
-      // [핵심 2: 긴 문장 내에서 한 줄이 끝나면, 바로 다음 줄(nextRowY)을 정확히 가이드라인 중앙에 배치하고 그 이상 넘어가지 않음]
+      // [핵심 2: 긴 문장 내에서 한 줄이 끝나면, 바로 다음 줄(nextRowY)로 부드럽게 이어지며 급정거 차단]
       const isAtRowEnd = clampedIdx >= rowEndIdx - 1;
       if (isAtRowEnd && hasNextRow) {
         return {
           confirmedY: nextRowY,
-          safeCeilingY: nextRowY,
+          safeCeilingY: nextRowY + lineHeightPx * 0.72,
         };
       }
 
       // [핵심 3: 현재 줄 내부를 읽고 있는 동안]
-      // 1) 아래에 빈 줄·챕터 제목·인써트/자막 블록(2~4줄 높이)이 있더라도, 현재 문장을 읽는 도중에는
-      //    진행 폭(intraRowSpan)을 현재 줄 높이(lineHeightPx * 0.78) 이내로 제한하여 읽고 있는 문장이
-      //    가이드라인 밖으로 먼저 올라가 버리는 현상을 원천 차단합니다!
-      // 2) 순항 상한선(safeCeilingY) 역시 현재 확정 위치에서 최대 0.24줄 앞까지만 열어 두어,
-      //    음성 패킷 사이 0.3~0.5초 구간은 끊김 없이 부드럽게 이어지면서도 다음 문장으로 혼자 흘러내려가지 않습니다!
+      // 줄 시작(0%)에서 끝(96%)까지 연속적으로 목표 위치를 보간하고,
+      // 순항 상한선(safeCeilingY)에 0.78줄의 부드러운 완충 구간을 두어
+      // Chrome STT 패킷 간격(0.3~0.8초)에서도 멈칫거림 없이 영화관 자막처럼 매끄럽게 미끄러집니다.
       const hardBoundaryY = isLastRowOfSentence
         ? hasNextSentence
           ? nextSentenceY
@@ -304,11 +303,11 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
         : currentRowY;
 
       const rawBoundarySpan = Math.max(0, hardBoundaryY - currentRowY);
-      const intraRowSpan = Math.min(rawBoundarySpan, lineHeightPx * 0.78);
-      const progressFraction = Math.min(0.90, (wordOrderInRow + 0.55) / Math.max(1, tokensInRow));
+      const intraRowSpan = Math.min(rawBoundarySpan, lineHeightPx * 0.96);
+      const progressFraction = Math.min(0.95, (wordOrderInRow + 0.6) / Math.max(1, tokensInRow));
       const confirmedY = currentRowY + progressFraction * intraRowSpan;
-      const cruiseLeadPx = Math.min(intraRowSpan * 0.30, lineHeightPx * 0.24);
-      const safeCeilingY = Math.min(hardBoundaryY, confirmedY + cruiseLeadPx);
+      const cruiseLeadPx = Math.max(lineHeightPx * 0.68, Math.min(rawBoundarySpan, lineHeightPx * 0.85));
+      const safeCeilingY = Math.max(confirmedY + cruiseLeadPx, hardBoundaryY);
 
       return { confirmedY, safeCeilingY };
     },
@@ -594,92 +593,97 @@ const PrompterScreenComponent: React.FC<PrompterScreenProps> = ({
             maxSafeCeilingYRef.current = scrollYRef.current;
             lastConfirmedYRef.current = scrollYRef.current;
           } else {
-            // [방송 스튜디오급 연속 유체 보간(Continuous Fluid Glide) + 엄격 상한선 엔진]:
-            // 네트워크 음성인식이 0.3~0.5초 간격으로 들어와도 톱니바퀴 끊김 없이 매끄럽게 미끄러지며,
-            // 아직 읽지 않은 다음 문장 상한선(maxSafeCeilingY) 앞에서만 유체처럼 부드럽게 감속 정지합니다.
+            // [방송 스튜디오급 연속 유체 컨베이어 엔진 (Silky Fluid Conveyor)]:
+            // 급가속·급정거 없는 단일 연속 속도 제어기로, 화자가 말하는 동안에는 물 흐르듯 일정한 리듬으로
+            // 미끄러지고, 말을 멈추면 0.35초 이내에 부드럽게 정지합니다.
+            const timeSinceTranscript =
+              globalAudioState.lastTranscriptTime > 0
+                ? now - globalAudioState.lastTranscriptTime
+                : Infinity;
+            const timeSinceLoudVoice =
+              globalAudioState.lastLoudVoiceTime > 0
+                ? now - globalAudioState.lastLoudVoiceTime
+                : Infinity;
+            const isVoiceAudiblyActive =
+              timeSinceTranscript < 2500 || timeSinceLoudVoice < 1600;
+
+            // 첫 발화에서 대본을 의역해서 읽거나 STT 초기 응답이 늦어지더라도,
+            // 실제 발화 텍스트(2글자 이상)가 들어오거나 뚜렷한 음성이 이어지면 즉시 부드러운 순항을 시작합니다!
+            if (!hasSpokenStartedRef.current) {
+              const hasRealTranscriptWords =
+                timeSinceTranscript < 2200 &&
+                (globalAudioState.lastTranscript || '').replace(/\s+/g, '').length >= 4;
+              if (hasRealTranscriptWords) {
+                hasSpokenStartedRef.current = true;
+                lastActiveVoiceTimeRef.current = now;
+              }
+            }
+
             if (!hasSpokenStartedRef.current) {
               velocityRef.current = 0;
             } else {
-              const timeSinceVoice = Math.min(
-                now - lastActiveVoiceTimeRef.current,
-                now - globalAudioState.lastVoiceTime
-              );
               const timeSinceLastMatch =
                 lastMatchTimeRef.current > 0
                   ? now - lastMatchTimeRef.current
                   : now - lastActiveVoiceTimeRef.current;
-              const timeSinceTranscript =
-                globalAudioState.lastTranscriptTime > 0
-                  ? now - globalAudioState.lastTranscriptTime
-                  : Infinity;
-              const timeSinceLoudVoice =
-                globalAudioState.lastLoudVoiceTime > 0
-                  ? now - globalAudioState.lastLoudVoiceTime
-                  : Infinity;
-              const isVoiceAudiblyActive =
-                timeSinceTranscript < 2200 || timeSinceLoudVoice < 1400;
-              const isSpeakerActivelyReading =
-                timeSinceLastMatch < 1800 &&
-                (timeSinceVoice < 1800 || timeSinceLoudVoice < 1400);
 
-              const gapToConfirmed = confirmedTargetYRef.current - scrollYRef.current;
+              // 화자의 평균 낭독 속도와 사용자 설정 속도(scrollSpeed)를 조화롭게 결합한 기본 컨베이어 속도
+              const userPaceHint = Math.max(lh * 0.24, Math.min(lh * 0.72, scrollSpeedRef.current * 1.15));
+              const naturalReadSpeed =
+                lastMatchTimeRef.current > 0
+                  ? predictedSpeedRef.current * 0.72 + userPaceHint * 0.28
+                  : userPaceHint * 0.82;
+              const baseCruiseSpeed = Math.max(lh * 0.28, Math.min(lh * 0.62, naturalReadSpeed));
 
-              // [하이브리드 발화·문맥 연속 순항 (Hybrid Voice-Active Continuity Glide)]:
-              // 1) 발표자가 대본과 다르게 의역/애드리브하거나,
-              // 2) 브라우저 음성인식(Chrome STT)이 일시적으로 2~4초 응답이 지연되는 동안에도,
-              // 마이크에서 주변 소음보다 뚜렷한 화자 음성(lastLoudVoiceTime < 1.4s) 또는 실시간 발화가 계속 들어오고 있다면
-              // 화면이 딱 멈추지 않고 화자의 평균 낭독 속도로 최대 3.5줄까지 자연스럽게 따라 올라갑니다.
-              // (말을 멈추면 1.4초 이내 즉시 감속 정지하며, 다음 문맥 앵커 단어가 잡히는 즉시 정확한 위치로 자동 재동기화!)
-              const isLiveParaphrasing =
-                isVoiceAudiblyActive &&
-                timeSinceLastMatch >= 900 &&
-                gapToConfirmed <= 0.5;
-              const effectiveCeilingY = isLiveParaphrasing
+              const posError = confirmedTargetYRef.current - scrollYRef.current;
+
+              // 의역/애드리브/STT 지연 중에도 화자가 계속 말하고 있다면 부드럽게 3.8줄까지 열어두고 순항
+              const isExtendedFlow = isVoiceAudiblyActive && timeSinceLastMatch >= 850;
+              const effectiveCeilingY = isExtendedFlow
                 ? Math.min(
                     maxScrollY,
-                    Math.max(maxSafeCeilingYRef.current, confirmedTargetYRef.current + lh * 3.5)
+                    Math.max(maxSafeCeilingYRef.current, confirmedTargetYRef.current + lh * 3.8)
                   )
-                : maxSafeCeilingYRef.current;
+                : Math.min(maxScrollY, maxSafeCeilingYRef.current);
               const headroomToCeiling = Math.max(0, effectiveCeilingY - scrollYRef.current);
 
-              // 안정형 추격 속도: 삽입글 건너뛰기나 문단 재동기화로 1.25줄 이상 간격이 벌어졌을 때도
-              // 화면이 갑자기 휙 내려가지 않도록 최대 2.1줄/초 이내로 차분하고 부드럽게 이동합니다.
-              const isCatchingUp = gapToConfirmed > lh * 1.25;
-              const maxDecel = isCatchingUp ? lh * 1.45 : lh * 1.1;
+              const isCatchingUp = posError > lh * 1.4;
+              const maxDecel = isCatchingUp ? lh * 1.35 : lh * 0.95;
               const maxSafeVelocity = isCatchingUp
-                ? Math.min(lh * 2.1, lh * 1.0 + gapToConfirmed * 0.85)
-                : lh * 1.1;
+                ? Math.min(lh * 1.95, lh * 0.95 + posError * 0.75)
+                : lh * 1.15;
 
               let desiredVelocity = 0;
 
               if (headroomToCeiling > 0.35) {
                 const brakingLimitVelocity = Math.sqrt(2 * maxDecel * headroomToCeiling);
 
-                if (gapToConfirmed > 0.5) {
-                  // 확정된 위치보다 뒤처진 경우: 평균 발화 속도에 완만한 비례 추종력을 더해 끊김 없이 연속 추격
-                  const gain = isCatchingUp ? 1.45 : 1.35;
-                  const followSpeed = predictedSpeedRef.current * 0.82 + gapToConfirmed * gain;
+                if (posError > 1.0) {
+                  // 확정된 발화 위치보다 뒤처진 경우: 기본 낭독 속도에 부드러운 비례 보정을 더해 튐 없이 추격
+                  const gain = isCatchingUp ? 1.15 : 0.95;
+                  const followSpeed = baseCruiseSpeed * 0.85 + posError * gain;
                   desiredVelocity = Math.min(maxSafeVelocity, followSpeed, brakingLimitVelocity);
-                } else if (isLiveParaphrasing) {
-                  // 의역/외래어/STT 일시 지연 중에도 멈추지 않고 화자 낭독 리듬으로 부드럽게 연속 순항
-                  const paraphraseCruise = Math.min(
-                    lh * 0.54,
-                    Math.max(lh * 0.28, predictedSpeedRef.current * 0.65)
+                } else if (isVoiceAudiblyActive) {
+                  // 화자가 계속 말하고 있을 때: 확정 위치보다 살짝 앞섰다면 급정거 대신 부드럽게 감속하며 리듬 유지!
+                  const aheadLines = Math.max(0, -posError) / Math.max(1, lh);
+                  const gentleThrottle = isExtendedFlow
+                    ? 0.82
+                    : Math.max(0.22, 1.0 - aheadLines * 0.65);
+                  desiredVelocity = Math.min(
+                    maxSafeVelocity,
+                    baseCruiseSpeed * gentleThrottle,
+                    brakingLimitVelocity
                   );
-                  desiredVelocity = Math.min(maxSafeVelocity, paraphraseCruise, brakingLimitVelocity);
-                } else if (isSpeakerActivelyReading) {
-                  // 다음 음성 패킷이 오기 전 0.3~0.5초 구간에서도 멈칫거리지 않고 발화 속도로 부드럽게 순항
-                  const gentleCruise = predictedSpeedRef.current * 0.58;
-                  desiredVelocity = Math.min(maxSafeVelocity, gentleCruise, brakingLimitVelocity);
                 } else {
+                  // 말을 멈춘 상태: 부드럽게 정지
                   desiredVelocity = 0;
                 }
               } else {
                 desiredVelocity = 0;
               }
 
-              // 급격한 속도 계단 변화를 없애는 지수 평활 필터 + 상한선 안전 제동 보장
-              const smoothRate = desiredVelocity >= velocityRef.current ? 9.5 : 12.0;
+              // 저주파 임계 감쇠 평활 필터: 속도 변화가 계단처럼 튀지 않고 카메라 돌리처럼 부드럽게 가감속
+              const smoothRate = desiredVelocity >= velocityRef.current ? 5.2 : 7.5;
               const alpha = 1 - Math.exp(-dt * smoothRate);
               const smoothed = velocityRef.current + (desiredVelocity - velocityRef.current) * alpha;
               const hardCap =

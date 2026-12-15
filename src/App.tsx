@@ -493,19 +493,17 @@ export function App() {
         // 자동 복구 등으로 정상 음성인식이 다시 들어오면 일시적 오류 배너를 즉시 해제
         setSpeechError((prev) => (prev ? null : prev));
         // Ignore stale recognition events right after manual sentence jump (← / → / click)
-        if (now - lastManualJumpTimeRef.current < 650) {
+        if (now - lastManualJumpTimeRef.current < 380) {
           return;
         }
 
-        // 실제 경과 시간 기반 유효 미매칭 횟수 계산:
-        // Chrome interim 이벤트가 50~100ms 간격으로 쏟아질 때 0.2초 만에 missedStreak가 4로 치솟아
-        // 2~3문장 아래(Zone 3/4)가 열리는 현상을 물리적으로 차단합니다!
+        // 실제 경과 시간 기반 유효 미매칭 횟수 계산 (1.6초 이후엔 광역 문맥 재탐색을 신속히 개방)
         let effectiveMissedStreak = missedMatchStreakRef.current;
         if (lastMatchWallTimeRef.current > 0) {
           const sinceLastMatch = now - lastMatchWallTimeRef.current;
-          if (sinceLastMatch < 950) {
+          if (sinceLastMatch < 750) {
             effectiveMissedStreak = Math.min(effectiveMissedStreak, 1);
-          } else if (sinceLastMatch < 2600) {
+          } else if (sinceLastMatch < 1800) {
             effectiveMissedStreak = Math.min(effectiveMissedStreak, 3);
           }
         }
@@ -557,11 +555,9 @@ export function App() {
           for (let k = curSpokenIdx + 1; k < tokens.length && tokens[k]?.sentenceIndex === baseSent; k++) {
             if (!isSkippableToken(tokens[k])) baseSentenceSpokenCount++;
           }
-          const requiredDwellMs =
-            baseSentenceSpokenCount <= 2 ? 0 : baseSentenceSpokenCount <= 4 ? 300 : 750;
+          const requiredDwellMs = baseSentenceSpokenCount <= 2 ? 0 : 250;
 
-          // [안전장치 A: 문장 길이 비례 체류 락 (Adaptive Cross-Sentence Cascade Lock)]
-          // 긴 문장 진입 직후 연쇄 점프는 750ms로 차단하되, "안녕하세요! 반갑습니다." 같은 1~2어절 문장은 막지 않습니다.
+          // [안전장치 A: 초단기 연쇄 점프 방지 (250ms)]
           if (
             spokenSentDelta >= 1 &&
             requiredDwellMs > 0 &&
@@ -574,10 +570,10 @@ export function App() {
             return;
           }
 
-          // [안전장치 B: 2문장 이상 원거리 점프 2단계 전진 확정 (2-Step Far-Jump Confirmation)]
-          // 단, 중간에 끼인 문장이 "반갑습니다." 같은 1~2어절 짧은 브릿지 문장(skippedIntermediateSpokenTokens < 3)인 경우는
-          // 정상 연속 발화로 통과시키고, 실제 문장(3어절 이상)을 통째로 건너뛸 때만 2단계 전진 확정을 요구합니다!
-          if (spokenSentDelta >= 2 && skippedIntermediateSpokenTokens >= 3) {
+          // [안전장치 B: 3문장 이상 대폭 원거리 점프 2단계 확인]
+          // 정상적인 1~2문장 의역·추격 전환은 지연 없이 즉시 통과시키고,
+          // 3문장(12어절) 이상 크게 건너뛸 때만 2단계 전진 확인으로 오점프를 방지합니다.
+          if (spokenSentDelta >= 3 && skippedIntermediateSpokenTokens >= 12) {
             const pending = pendingFarJumpRef.current;
             const isConfirmedBySecondStep =
               pending !== null &&
@@ -632,13 +628,21 @@ export function App() {
           pushVoiceDebugLog(
             `[${tsShort}][${tagIF}] MISS cur=${curTokLabel} ms=${effectiveMissedStreak} | "${transcript}"`
           );
-          // 50ms 단위로 들어오는 부분 음절 interim마다 카운트가 폭증하지 않도록 450ms 간격(또는 문장 확정 시)으로만 누적
-          if (isFinal || now - lastMissIncrementTimeRef.current >= 450) {
+          // 50ms 단위로 들어오는 부분 음절 interim마다 카운트가 폭증하지 않도록 350ms 간격(또는 문장 확정 시)으로만 누적
+          if (isFinal || now - lastMissIncrementTimeRef.current >= 350) {
             missedMatchStreakRef.current = Math.min(20, missedMatchStreakRef.current + 1);
             lastMissIncrementTimeRef.current = now;
           }
-          globalAudioState.matchStatus =
-            effectiveMissedStreak >= 3 ? 'resyncing' : 'searching';
+          const sinceLastMatchForHud =
+            lastMatchWallTimeRef.current > 0 ? now - lastMatchWallTimeRef.current : Infinity;
+          // 짧은 부분 음절 미스마다 HUD가 "탐색 중"으로 깜빡이지 않도록 안정적으로 상태 유지
+          if (sinceLastMatchForHud < 2000 && hasSpokenStartedRef.current) {
+            globalAudioState.matchStatus = 'matched';
+          } else if (effectiveMissedStreak >= 2 || hasSpokenStartedRef.current) {
+            globalAudioState.matchStatus = 'resyncing';
+          } else {
+            globalAudioState.matchStatus = 'searching';
+          }
         }
       },
       (error: string) => {
