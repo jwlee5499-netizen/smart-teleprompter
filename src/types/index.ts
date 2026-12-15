@@ -28,7 +28,6 @@ export interface PrompterSettings {
   showTimer: boolean;        // 타이머 표시
   showProgressBar: boolean;  // 진행률 표시
   voiceTracking: boolean;    // 음성 인식 추적 활성화
-  voiceScrollMode?: 'word' | 'rhythm'; // 'word': 기존 단어/문맥 동조, 'rhythm': 말소리 리듬(VAD) 모드
   voiceLanguage: string;     // 'ko-KR' 등
   guidePosition: number;     // 상단 기준 가이드라인 위치 % (기본 35%)
 }
